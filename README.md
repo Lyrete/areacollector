@@ -6,7 +6,7 @@ Mockup stage: there is no database yet, so collected areas and tracks are stored
 
 ## Setup
 
-Requires Node ≥ 22.17 (SvelteKit 3); `.nvmrc` pins 26.
+Requires Node 26 (`engines` in package.json, also used by Vercel; `.nvmrc` for nvm).
 
 ```sh
 nvm use
