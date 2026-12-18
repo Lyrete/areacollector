@@ -1,0 +1,13 @@
+allowBuilds:
+  esbuild: false
+
+# Security fixes for transitive dependencies (pnpm audit). Remove once upstream catches up.
+minimumReleaseAgeExclude:
+  - tar@8.1.10
+
+overrides:
+  # osmtogeojson pins 0.8.3; same API in the patched 0.8.x line.
+  '@xmldom/xmldom@<0.8.15': ^0.8.15
+  # @vercel/nft → @mapbox/node-pre-gyp asks for tar ^7; nft only uses node-pre-gyp's path
+  # helpers, which never load tar.
+  'tar@<8': ^8.1.10
