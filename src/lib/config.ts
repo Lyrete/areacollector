@@ -3,8 +3,16 @@ export const APP_TITLE = 'Area collector';
 /** Initial map view: [west, south, east, north] (Finland). */
 export const MAP_BOUNDS: [number, number, number, number] = [19.0, 59.6, 31.6, 70.1];
 
-/** Layers offered when nothing is cached locally (e.g. on Vercel); served via the Overpass fallback. */
-export const DEFAULT_LAYERS: { country: string; level: number }[] = [{ country: 'FI', level: 8 }];
+/**
+ * Layers offered when nothing is cached locally, i.e. in the Vercel deployment. Each one is
+ * prerendered at build time (one Overpass query per layer, so every entry adds build time); other
+ * layers fall back to a live Overpass query on first request.
+ */
+export const DEFAULT_LAYERS: { country: string; level: number }[] = [
+	{ country: 'FI', level: 8 },
+	{ country: 'NO', level: 7 },
+	{ country: 'SE', level: 7 }
+];
 
 type Label = { label: string; unit: string };
 

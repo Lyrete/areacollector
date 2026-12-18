@@ -8,6 +8,7 @@
 	import { APP_TITLE, MAP_BOUNDS } from '#lib/config.ts';
 	import { layers } from '#lib/layers.svelte.ts';
 	import { live } from '#lib/live.svelte.ts';
+	import { CONNECTORS_ENABLED } from '#lib/features.ts';
 	import { collection } from '#lib/store.svelte.ts';
 	import { parseTrackFile } from '#lib/tracks.ts';
 
@@ -33,15 +34,18 @@
 			}
 		};
 		void layers.init();
-		void collection.loadRemote();
-		void collection.loadSyncedLines();
-		const stopLive = live.start({
-			onTracks: () => {
-				void collection.loadRemote();
-				void collection.loadSyncedLines();
-			},
-			onLayers: () => void layers.refreshCatalogue()
-		});
+		let stopLive = () => {};
+		if (CONNECTORS_ENABLED) {
+			void collection.loadRemote();
+			void collection.loadSyncedLines();
+			stopLive = live.start({
+				onTracks: () => {
+					void collection.loadRemote();
+					void collection.loadSyncedLines();
+				},
+				onLayers: () => void layers.refreshCatalogue()
+			});
+		}
 		return () => {
 			stopLive();
 			layers.onLoaded = null;

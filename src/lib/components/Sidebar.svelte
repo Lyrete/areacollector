@@ -21,6 +21,7 @@
 	import type { CollectedEntry, StoredTrack } from '#lib/store.svelte.ts';
 	import { ACCEPTED_TRACK_FILES } from '#lib/tracks.ts';
 	import { dev } from '$app/env';
+	import { CONNECTORS_ENABLED } from '#lib/features.ts';
 	import SupportLink from '#lib/components/SupportLink.svelte';
 	import type { CollectorState, RemoteConnectorData } from '#lib/types.ts';
 
@@ -176,40 +177,44 @@
 			</Alert.Root>
 		{/if}
 
-		<div class="rounded-lg bg-muted/60 px-3 py-2 text-sm">
-			<div class="mb-1 text-xs font-medium text-muted-foreground">Connectors</div>
-			{#if connectors.length === 0}
-				<p class="text-xs text-muted-foreground">
-					No synced activities. Run <code class="rounded bg-background px-1">
-						pnpm connector:sync intervals
-					</code>.
-				</p>
-			{/if}
-			{#each connectors as c (c.id)}
-				<div class="flex items-center justify-between gap-2">
-					<span>{c.name}</span>
-					<span class="flex items-center gap-1.5 text-xs text-muted-foreground">
-						<Badge variant="secondary" class="tabular-nums">{c.activities.length} activities</Badge>
-						{#if c.syncedAt}synced {dateFmt(c.syncedAt)}{/if}
-					</span>
-				</div>
-			{/each}
-			{#if collector.state === 'running'}
-				<div class="mt-2 space-y-1">
-					<p class="flex items-center gap-1.5 text-xs text-muted-foreground">
-						<RefreshCwIcon class="size-3 animate-spin" />
-						Collecting areas ({collector.layers.join(', ')})
-						<span class="ml-auto tabular-nums">{collector.done}/{collector.total}</span>
+		{#if CONNECTORS_ENABLED}
+			<div class="rounded-lg bg-muted/60 px-3 py-2 text-sm">
+				<div class="mb-1 text-xs font-medium text-muted-foreground">Connectors</div>
+				{#if connectors.length === 0}
+					<p class="text-xs text-muted-foreground">
+						No synced activities. Run <code class="rounded bg-background px-1">
+							pnpm connector:sync intervals
+						</code>.
 					</p>
-					<Progress
-						value={collector.total ? (collector.done / collector.total) * 100 : 0}
-						class="h-1"
-					/>
-				</div>
-			{:else if collector.state === 'error'}
-				<p class="mt-2 text-xs text-destructive">Collecting failed: {collector.message}</p>
-			{/if}
-		</div>
+				{/if}
+				{#each connectors as c (c.id)}
+					<div class="flex items-center justify-between gap-2">
+						<span>{c.name}</span>
+						<span class="flex items-center gap-1.5 text-xs text-muted-foreground">
+							<Badge variant="secondary" class="tabular-nums">
+								{c.activities.length} activities
+							</Badge>
+							{#if c.syncedAt}synced {dateFmt(c.syncedAt)}{/if}
+						</span>
+					</div>
+				{/each}
+				{#if collector.state === 'running'}
+					<div class="mt-2 space-y-1">
+						<p class="flex items-center gap-1.5 text-xs text-muted-foreground">
+							<RefreshCwIcon class="size-3 animate-spin" />
+							Collecting areas ({collector.layers.join(', ')})
+							<span class="ml-auto tabular-nums">{collector.done}/{collector.total}</span>
+						</p>
+						<Progress
+							value={collector.total ? (collector.done / collector.total) * 100 : 0}
+							class="h-1"
+						/>
+					</div>
+				{:else if collector.state === 'error'}
+					<p class="mt-2 text-xs text-destructive">Collecting failed: {collector.message}</p>
+				{/if}
+			</div>
+		{/if}
 	</div>
 
 	<Tabs.Root value="collected" class="mt-3 flex min-h-0 flex-1 flex-col gap-0">

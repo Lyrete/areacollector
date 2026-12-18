@@ -1,12 +1,20 @@
 import { error } from '@sveltejs/kit';
 import { readFile } from 'node:fs/promises';
+import { DEFAULT_LAYERS } from '#lib/config.ts';
 import {
 	BoundaryParamError,
 	boundaryPath,
 	fetchBoundaries,
 	parseParams
 } from '#lib/server/boundaries.ts';
-import type { RequestHandler } from './$types';
+import type { EntryGenerator, RequestHandler } from './$types';
+
+// The default layers are built once per deploy and served as static files from the CDN, so nobody
+// waits for Overpass. Any other layer still goes through the live handler below. If Overpass fails
+// during the build, the build fails (rather than deploying without boundaries).
+export const prerender = 'auto';
+export const entries: EntryGenerator = () =>
+	DEFAULT_LAYERS.map((l) => ({ country: l.country, level: String(l.level) }));
 
 // Overpass queries for a whole country can take a while.
 export const config = { maxDuration: 300 };

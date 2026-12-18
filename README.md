@@ -38,6 +38,8 @@ Boundaries come from OpenStreetMap via the Overpass API and are **not committed*
 
 Connectors pull activities from other services into local files under `data/tracks/<connector>/` (gitignored), until there's a database. The app draws all synced tracks and counts them towards collected areas.
 
+For now connectors are only enabled in `pnpm dev` (`CONNECTORS_ENABLED` in `src/lib/features.ts`). Elsewhere, e.g. the Vercel deployment, the Connectors box is hidden and the page doesn't call the connector APIs (`/api/tracks*`, `/api/events`).
+
 ### intervals.icu
 
 1. Copy `.env.example` to `.env` and set `INTERVALS_API_KEY` (intervals.icu → Settings → Developer Settings).
@@ -87,4 +89,9 @@ sed -i 's#"\#lib/utils.js"#"\#lib/utils.ts"#' src/lib/components/ui/<component>/
 
 ## Deploying
 
-Uses `@sveltejs/adapter-vercel`; SvelteKit config lives in `vite.config.ts` (SvelteKit 3 no longer reads `svelte.config.js`). The boundaries endpoint runs as a Vercel Function with `maxDuration: 300`, because a cold Overpass query for Finland takes around 45 s.
+Uses `@sveltejs/adapter-vercel`; SvelteKit config lives in `vite.config.ts` (SvelteKit 3 no longer reads `svelte.config.js`).
+
+- **Which layers the deployment has:** `DEFAULT_LAYERS` in `src/lib/config.ts` (currently FI 8, NO 7, SE 7). Their menu labels come from `LAYER_LABELS` in the same file.
+- **Prerendered at build time:** each default layer is fetched from Overpass during the build (two at a time) and deployed as a static file on the CDN, so it's warm without anyone visiting first. Each layer adds roughly a minute of build time. If Overpass fails for one, the build fails (`Failed to prerender /api/boundaries/<CC>/<LEVEL>`) instead of deploying without it; just redeploy.
+- **Other layers** go through the live boundaries function (`maxDuration: 300`, since a cold Overpass query for a whole country can take around a minute), cached at the CDN for a week.
+- **Local `pnpm build`** prerenders from your `data/boundaries/` files when present; a default layer missing locally is fetched from Overpass.

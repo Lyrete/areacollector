@@ -7,7 +7,10 @@ export default defineConfig({
 	plugins: [
 		tailwindcss(),
 		sveltekit({
-			adapter: adapter()
+			adapter: adapter(),
+			// Prerendered boundary layers are Overpass queries: run two at a time (Overpass allows
+			// a couple of concurrent queries per client; more just get rate-limited and retried).
+			prerender: { concurrency: 2 }
 		})
 	]
 });
