@@ -1,0 +1,132 @@
+import { simplify } from '@turf/turf';
+import { unionIds, type LayerAreas } from './areas';
+import type { RemoteConnectorData, TrackCollection } from './types';
+
+export type StoredTrack = {
+	id: string;
+	name: string;
+	/** Track start time if known, otherwise when it was added. */
+	date: string;
+	addedAt: string;
+	/** Boundary ids this track passes through (union of `areas`). */
+	boundaryIds: string[];
+	/** Areas per layer with the layer version; missing in tracks saved before per-layer collecting. */
+	areas?: LayerAreas;
+	/** Simplified geometry, for drawing only. */
+	lines: TrackCollection;
+};
+
+export type CollectedEntry = { firstDate: string; trackIds: string[] };
+
+const STORAGE_KEY = 'areacollector:v1';
+
+/**
+ * Client-side mock of the collection, persisted to localStorage.
+ * Keep the public API (tracks, collected, addTrack, removeTrack, reset) small so a
+ * backend can replace the storage later.
+ */
+class CollectionStore {
+	tracks = $state<StoredTrack[]>([]);
+	saveError = $state<string | null>(null);
+	/** Activities synced by connectors (read-only, served from local files; not saved in localStorage). */
+	remote = $state.raw<RemoteConnectorData[]>([]);
+	/** Simplified lines of all synced activities, for drawing. */
+	syncedLines = $state.raw<TrackCollection | null>(null);
+
+	collected = $derived.by(() => {
+		const map: Record<string, CollectedEntry> = {};
+		for (const t of this.tracks) {
+			for (const id of t.boundaryIds) {
+				const e = (map[id] ??= { firstDate: t.date, trackIds: [] });
+				e.trackIds.push(t.id);
+				if (t.date < e.firstDate) e.firstDate = t.date;
+			}
+		}
+		for (const c of this.remote) {
+			for (const a of c.activities) {
+				for (const id of a.boundaryIds) {
+					const e = (map[id] ??= { firstDate: a.startTime, trackIds: [] });
+					e.trackIds.push(`${c.id}:${a.id}`);
+					if (a.startTime < e.firstDate) e.firstDate = a.startTime;
+				}
+			}
+		}
+		return map;
+	});
+
+	constructor() {
+		if (typeof localStorage === 'undefined') return;
+		try {
+			const raw = localStorage.getItem(STORAGE_KEY);
+			if (raw) this.tracks = JSON.parse(raw).tracks ?? [];
+		} catch (e) {
+			console.warn('Could not read saved collection', e);
+		}
+	}
+
+	async loadRemote() {
+		try {
+			const res = await fetch('/api/tracks');
+			if (res.ok) this.remote = (await res.json()).connectors;
+		} catch (e) {
+			console.warn('Could not load synced activities', e);
+		}
+	}
+
+	async loadSyncedLines() {
+		try {
+			const res = await fetch('/api/tracks/lines');
+			if (res.ok) this.syncedLines = await res.json();
+		} catch (e) {
+			console.warn('Could not load synced tracks', e);
+		}
+	}
+
+	addTrack(input: { name: string; time?: string; lines: TrackCollection; areas: LayerAreas }) {
+		const now = new Date().toISOString();
+		this.tracks.push({
+			id: crypto.randomUUID(),
+			name: input.name,
+			date: input.time ?? now,
+			addedAt: now,
+			areas: input.areas,
+			boundaryIds: unionIds(input.areas),
+			// ~5 m tolerance keeps tracks recognisable while keeping localStorage small.
+			lines: simplify(input.lines, { tolerance: 0.00005 })
+		});
+		this.#save();
+	}
+
+	/** Records a track's areas in one layer (e.g. after that layer loaded or changed). */
+	setLayerAreas(trackId: string, layerId: string, version: string, ids: string[]) {
+		const t = this.tracks.find((t) => t.id === trackId);
+		if (!t) return;
+		// Tracks saved before per-layer collecting keep their old ids until each layer has run.
+		const legacy = t.areas ? [] : t.boundaryIds;
+		t.areas = { ...t.areas, [layerId]: { version, ids } };
+		t.boundaryIds = [...new Set([...legacy, ...unionIds(t.areas)])];
+		this.#save();
+	}
+
+	removeTrack(id: string) {
+		this.tracks = this.tracks.filter((t) => t.id !== id);
+		this.#save();
+	}
+
+	reset() {
+		this.tracks = [];
+		this.#save();
+	}
+
+	#save() {
+		try {
+			localStorage.setItem(STORAGE_KEY, JSON.stringify({ tracks: $state.snapshot(this.tracks) }));
+			this.saveError = null;
+		} catch (e) {
+			console.error(e);
+			this.saveError = 'Browser storage is full: this change will be lost on reload.';
+		}
+	}
+}
+
+export const collection = new CollectionStore();

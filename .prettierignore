@@ -2,3 +2,9 @@
 package-lock.json
 pnpm-lock.yaml
 yarn.lock
+
+# Generated / build output
+/data
+/.vercel
+/.svelte-kit
+/build

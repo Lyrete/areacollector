@@ -1,38 +1,90 @@
-# create-svelte
+# Area Collector
 
-Everything you need to build a Svelte project, powered by [`create-svelte`](https://github.com/sveltejs/kit/tree/main/packages/create-svelte).
+Upload GPS tracks (GPX, KML, TCX, GeoJSON) and collect the administrative areas they pass through, per boundary layer (a country + OSM admin level, e.g. Finnish municipalities `FI/8`). Fetch whichever layers you want; the **Layers** menu on the map toggles them, and each layer keeps its own collected count.
 
-## Creating a project
+Mockup stage: there is no database yet, so collected areas and tracks are stored in the browser's localStorage.
 
-If you're seeing this, you've probably already done this step. Congrats!
+## Setup
 
-```bash
-# create a new project in the current directory
-npm create svelte@latest
+Requires Node ≥ 22.17 (SvelteKit 3); `.nvmrc` pins 26.
 
-# create a new project in my-app
-npm create svelte@latest my-app
+```sh
+nvm use
+pnpm install
+pnpm data:fetch          # fetch boundaries once into data/boundaries/ (gitignored)
+pnpm dev
 ```
 
-## Developing
+## Boundary data
 
-Once you've created a project and installed dependencies with `npm install` (or `pnpm install` or `yarn`), start a development server:
+Boundaries come from OpenStreetMap via the Overpass API and are **not committed** to the repo.
 
-```bash
-npm run dev
+- `pnpm data:fetch [COUNTRY] [LEVEL[,LEVEL…]] [--force]`: e.g. `pnpm data:fetch FI 8`, or `pnpm data:fetch SE 4,7,8` for several levels in one Overpass query. Writes `data/boundaries/FI/8.geojson` (one folder per country, one file per admin level), simplified for rendering. Borders are simplified as a shared topology (TopoJSON), so neighbouring areas keep identical borders: no overlaps, no gaps.
+- The raw Overpass response is kept in `data/raw/<COUNTRY>/<LEVEL>.osm.json.gz`. `pnpm data:fetch FI 8 --reprocess` rebuilds the boundary file from it without querying Overpass; `--all --reprocess` rebuilds every layer that has one.
+- `pnpm data:fetch --all --force` re-fetches every cached layer (add a country, e.g. `SE --all --force`, to limit it). It sends one batched query per country covering all its levels, splits the response back into per-level raw files, and falls back to one query per level if the batched query keeps failing. Layers fetched before raw responses were kept need one `--force` re-fetch. It takes about a minute and skips the fetch if the file already exists. If Overpass returns no boundaries (the country doesn't use that admin level), nothing is written; existing empty files are hidden from the app.
+- The app loads `/api/boundaries/<COUNTRY>/<LEVEL>`. That endpoint serves the local file if it exists. Otherwise (e.g. on Vercel) it queries Overpass live and returns the result with a week-long CDN cache header.
+- `GET /api/boundaries` lists the cached layers, which become the entries of the Layers menu. If nothing is cached (e.g. on Vercel), it lists the defaults from `DEFAULT_LAYERS` in `src/lib/config.ts`.
+- **Layer names** are derived when a layer is fetched or reprocessed. Wikidata comes first: the most common "instance of" among the boundaries' `wikidata=*` items (e.g. _municipality of Finland_ → "Municipalities"). The fallback is OSM's `border_type`/`designation` tags. The result is stored in `data/boundaries/<CC>/<level>.meta.json`. Set `WIKIDATA_API_URL` to use another endpoint.
+  - The label shown is, in order: `LAYER_LABEL_OVERRIDES` (`src/lib/config.ts`, for fixing an awkward name), the derived name, `LAYER_LABELS` (fallbacks for layers without a derived name), then "Level N".
+- Collecting is **incremental**: every track records its areas per layer, together with the layer's version (file mtime + size). Only missing track + layer pairs get collected: new tracks, new layers, or re-fetched layers. `boundaryIds` stays the union of all layers (OSM relation ids are globally unique).
+  - **Uploaded tracks** (browser) are collected against a layer when it loads, and only if they haven't been collected against that version yet.
+  - **Synced activities** are collected by the sync itself. Afterwards the **background collector** in the server process (`pnpm dev`/`preview`, started on the first request through `src/hooks.server.ts`) watches `data/` and collects whatever is pending when a layer is added or changed. It pushes progress and change events to open pages over Server-Sent Events (`/api/events`), so the map updates without a reload. It doesn't run on Vercel.
+  - **Without the server:** `pnpm collect [connector…] [--force]` does a one-off run.
+  - **Locking:** a sync holds `data/tracks/<id>/.sync.lock`, and the collector skips that connector until the sync is done.
+- `DATA_DIR` overrides where the cache lives (default `data`).
+- Set `OVERPASS_URL` to use a different Overpass instance (default `https://overpass-api.de/api/interpreter`).
 
-# or start the server and open the app in a new browser tab
-npm run dev -- --open
+## Connectors
+
+Connectors pull activities from other services into local files under `data/tracks/<connector>/` (gitignored), until there's a database. The app draws all synced tracks and counts them towards collected areas.
+
+### intervals.icu
+
+1. Copy `.env.example` to `.env` and set `INTERVALS_API_KEY` (intervals.icu → Settings → Developer Settings).
+2. Run `pnpm data:fetch` first, so activities can be matched to municipalities.
+3. Run `pnpm connector:sync intervals`.
+
+| Option                     | Meaning                                                                                                              |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `--since YYYY-MM-DD`       | List activities from this date. The default is the last synced activity minus 7 days, or everything on the first run |
+| `--limit N`                | Fetch at most N new tracks (trial runs)                                                                              |
+| `--force`                  | Re-fetch tracks that are already synced (with `--recollect`: re-collect every layer)                                 |
+| `--recollect`              | Collect stored tracks against layers they're missing, without calling the API (same as `pnpm collect <id>`)          |
+| `--progress=auto\|bar\|ci` | Progress display (see below)                                                                                         |
+| `--progress-interval N`    | Seconds between status lines in `ci` mode (default 10)                                                               |
+
+Notes:
+
+- The API allows 5000 requests a day, and each track is one request. The sync stops cleanly near the limit; run it again to continue.
+- Activities that reached intervals.icu via **Strava** have no data in the API (Strava's terms), so they are skipped and counted in the summary. Indoor activities without GPS are skipped too.
+- Output: `activities/<id>.geojson` (full resolution), `manifest.json` (status and collected areas per activity), and `combined.geojson` (simplified, used for drawing via `/api/tracks/lines`).
+
+### Progress output
+
+Both `pnpm data:fetch` and `pnpm connector:sync` report progress on stderr. They accept `--progress` and `--progress-interval`:
+
+- `bar`: a single line redrawn in place, with a bar, time remaining and the current item. Used in interactive terminals.
+- `ci`: a plain status line every `--progress-interval` seconds (default 10), plus one at each phase start and end. Nothing is redrawn, so it works in CI logs and pipes.
+- `auto` (default): `ci` when the `CI` env var is set or the output isn't a terminal, otherwise `bar`.
+
+### Adding a connector
+
+1. Implement the `Connector` interface (`src/lib/server/connectors/types.ts`) in `src/lib/server/connectors/<id>.ts`: `listActivities()` yields activity summaries and `fetchTrack()` returns lines. Use `createHttpClient()` from `http.ts` for throttling and rate-limit handling.
+2. Register it in `src/lib/server/connectors/index.ts`.
+3. List its env vars in the connector's `env` array and in `.env.example`.
+4. Run `pnpm connector:sync <id>`. Storage, collecting and the map work unchanged.
+
+## UI
+
+**Theme:** light, dark or system, picked from the settings button under the zoom controls (`src/lib/components/SettingsMenu.svelte`, more settings go there too). The choice is stored in localStorage (`src/lib/theme.svelte.ts`), and an inline script in `src/app.html` applies it before first paint. Dark mode also switches to OpenFreeMap's dark basemap. Basemaps and all map colours, per theme, live in `src/lib/map-style.ts`.
+
+Components come from [shadcn-svelte](https://shadcn-svelte.com) (`nova` style, neutral base colour; Tailwind v4, bits-ui, lucide icons, Geist font), configured in `components.json`. Add more with:
+
+```sh
+pnpm dlx shadcn-svelte@latest add <component>
+sed -i 's#"\#lib/utils.js"#"\#lib/utils.ts"#' src/lib/components/ui/<component>/*   # SvelteKit 3 imports need .ts
 ```
 
-## Building
+## Deploying
 
-To create a production version of your app:
-
-```bash
-npm run build
-```
-
-You can preview the production build with `npm run preview`.
-
-> To deploy your app, you may need to install an [adapter](https://kit.svelte.dev/docs/adapters) for your target environment.
+Uses `@sveltejs/adapter-vercel`; SvelteKit config lives in `vite.config.ts` (SvelteKit 3 no longer reads `svelte.config.js`). The boundaries endpoint runs as a Vercel Function with `maxDuration: 300`, because a cold Overpass query for Finland takes around 45 s.
