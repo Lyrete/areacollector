@@ -79,7 +79,7 @@ async function fromStore(
 		features: status?.features ?? null,
 		version: status?.version ?? 'pending',
 		status: status?.state === 'ready' ? 'ready' : (status?.state ?? 'refreshing'),
-		url: status?.dataUrl,
+		hasData: !!status?.dataPath,
 		error: status?.state === 'error' ? status.error : undefined
 	};
 }

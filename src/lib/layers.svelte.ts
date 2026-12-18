@@ -170,7 +170,7 @@ class LayerStore {
 		if (!info || this.loading[id]) return;
 		if (this.data[id] && this.#loadedVersions[id] === info.version) return;
 		// Deployment: no data until the background refresh has stored some (see `waiting`).
-		if (info.status && !info.url) {
+		if (info.status && !info.hasData) {
 			if (info.status === 'error') this.errors[id] = info.error ?? 'Background refresh failed';
 			else delete this.errors[id];
 			return;
@@ -178,7 +178,7 @@ class LayerStore {
 		this.loading[id] = true;
 		delete this.errors[id];
 		try {
-			const res = await fetch(info.url ?? boundariesUrl(info.country, info.level, info.version));
+			const res = await fetch(boundariesUrl(info.country, info.level, info.version));
 			if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
 			const fc = (await res.json()) as BoundaryCollection;
 			this.data = { ...this.data, [id]: fc };

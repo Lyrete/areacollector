@@ -12,7 +12,7 @@ export async function refreshLayer(store: BoundaryStore, country: string, level:
 	const id = layerId(country, level);
 	const previous = await store.getStatus(id);
 	const keep = {
-		dataUrl: previous?.dataUrl,
+		dataPath: previous?.dataPath,
 		version: previous?.version,
 		features: previous?.features,
 		refreshedAt: previous?.refreshedAt
@@ -35,20 +35,27 @@ export async function refreshLayer(store: BoundaryStore, country: string, level:
 				)
 		});
 		if (fc.features.length === 0) throw new Error(`Overpass returned no ${id} boundaries`);
-		const dataUrl = await store.putData(id, JSON.stringify(fc));
+		const json = JSON.stringify(fc);
+		// The app serves the data from a Vercel Function, whose responses are capped at 4.5 MB.
+		const bytes = Buffer.byteLength(json);
+		if (bytes > MAX_LAYER_BYTES)
+			throw new Error(
+				`${id} is ${(bytes / 1e6).toFixed(1)} MB, too large to serve (limit ${(MAX_LAYER_BYTES / 1e6).toFixed(1)} MB); it needs splitting or compression`
+			);
+		const dataPath = await store.putData(id, json);
 		const refreshedAt = new Date().toISOString();
 		await store.setStatus(id, {
 			state: 'ready',
-			dataUrl,
+			dataPath,
 			version: `store-${Date.parse(refreshedAt)}`,
 			features: fc.features.length,
 			refreshedAt,
 			startedAt,
 			processing: PROCESSING_VERSION
 		});
-		if (keep.dataUrl && keep.dataUrl !== dataUrl) {
+		if (keep.dataPath && keep.dataPath !== dataPath) {
 			await store
-				.deleteData(keep.dataUrl)
+				.deleteData(keep.dataPath)
 				.catch((e) => console.warn(`[refresh ${id}] could not delete old data:`, e));
 		}
 		console.log(`[refresh ${id}] stored ${fc.features.length} features`);
@@ -64,6 +71,9 @@ export async function refreshLayer(store: BoundaryStore, country: string, level:
 		});
 	}
 }
+
+/** Just under the 4.5 MB Vercel Function response limit. Overridable for testing. */
+const MAX_LAYER_BYTES = Number(process.env.MAX_LAYER_BYTES) || 4.4e6;
 
 const pending = new Set<string>();
 

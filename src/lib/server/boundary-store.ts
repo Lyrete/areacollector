@@ -12,8 +12,8 @@ export const PROCESSING_VERSION = 1;
 
 export type LayerStatus = {
 	state: 'ready' | 'refreshing' | 'error';
-	/** Where the current data lives (a public Blob URL, or an app URL for the folder store). */
-	dataUrl?: string;
+	/** Store path of the current data (served by /api/boundaries/<CC>/<level>). */
+	dataPath?: string;
 	/** Changes with every refresh; becomes the layer's version in the catalogue. */
 	version?: string;
 	features?: number;
@@ -27,22 +27,27 @@ export type LayerStatus = {
 export interface BoundaryStore {
 	getStatus(id: string): Promise<LayerStatus | null>;
 	setStatus(id: string, status: LayerStatus): Promise<void>;
-	/** Stores a new data file for the layer and returns its URL. */
+	/** Stores a new data file for the layer and returns its path. */
 	putData(id: string, json: string): Promise<string>;
-	deleteData(url: string): Promise<void>;
+	/** The data at a path, or null if it doesn't exist. */
+	readData(path: string): Promise<ReadableStream<Uint8Array> | null>;
+	deleteData(path: string): Promise<void>;
 }
 
 const statusPath = (id: string) => `boundaries/${id.replace('-', '/')}.json`;
-const dataPath = (id: string, stamp: number) =>
-	`boundaries/${id.replace('-', '/')}-${stamp}.geojson`;
+const newDataPath = (id: string) => `boundaries/${id.replace('-', '/')}-${Date.now()}.geojson`;
 
+/**
+ * Vercel Blob, private store: blobs have no public URL, so the app serves layer data itself
+ * (with a per-version CDN cache, see /api/boundaries/[country]/[level]).
+ */
 class BlobStore implements BoundaryStore {
 	#blob = import('@vercel/blob');
 
 	async getStatus(id: string) {
 		const { get } = await this.#blob;
-		// Straight from storage, not the CDN: status changes while a refresh runs.
-		const res = await get(statusPath(id), { access: 'public', useCache: false });
+		// Straight from storage, not the cache: status changes while a refresh runs.
+		const res = await get(statusPath(id), { access: 'private', useCache: false });
 		if (!res || res.statusCode !== 200) return null;
 		return (await new Response(res.stream).json()) as LayerStatus;
 	}
@@ -50,7 +55,7 @@ class BlobStore implements BoundaryStore {
 	async setStatus(id: string, status: LayerStatus) {
 		const { put } = await this.#blob;
 		await put(statusPath(id), JSON.stringify(status), {
-			access: 'public',
+			access: 'private',
 			addRandomSuffix: false,
 			allowOverwrite: true,
 			contentType: 'application/json',
@@ -60,35 +65,48 @@ class BlobStore implements BoundaryStore {
 
 	async putData(id: string, json: string) {
 		const { put } = await this.#blob;
-		// A new pathname per refresh, so the (long) CDN cache can never serve old data.
-		const { url } = await put(dataPath(id, Date.now()), json, {
-			access: 'public',
+		// A new path per refresh, so cached responses for an old version never mix with new data.
+		const { pathname } = await put(newDataPath(id), json, {
+			access: 'private',
 			addRandomSuffix: false,
 			contentType: 'application/geo+json'
 		});
-		return url;
+		return pathname;
 	}
 
-	async deleteData(url: string) {
+	async readData(path: string) {
+		const { get } = await this.#blob;
+		const res = await get(path, { access: 'private' });
+		return res?.statusCode === 200 ? res.stream : null;
+	}
+
+	async deleteData(path: string) {
 		const { del } = await this.#blob;
-		await del(url);
+		await del(path);
 	}
 }
 
-/** Local stand-in for Blob: files in a folder, data served by /api/boundaries/store/[...path]. */
+/** Local stand-in for Blob (BOUNDARY_STORE_DIR): files in a folder. For testing. */
 class FsStore implements BoundaryStore {
 	constructor(readonly dir: string) {}
 
+	#file(path: string) {
+		const file = resolve(this.dir, path);
+		if (!file.startsWith(resolve(this.dir) + '/'))
+			throw new Error(`Path outside the store: ${path}`);
+		return file;
+	}
+
 	async getStatus(id: string) {
 		try {
-			return JSON.parse(await readFile(resolve(this.dir, statusPath(id)), 'utf8')) as LayerStatus;
+			return JSON.parse(await readFile(this.#file(statusPath(id)), 'utf8')) as LayerStatus;
 		} catch {
 			return null;
 		}
 	}
 
 	async #write(path: string, data: string) {
-		const file = resolve(this.dir, path);
+		const file = this.#file(path);
 		await mkdir(dirname(file), { recursive: true });
 		await writeFile(file + '.tmp', data);
 		await rename(file + '.tmp', file);
@@ -99,25 +117,21 @@ class FsStore implements BoundaryStore {
 	}
 
 	async putData(id: string, json: string) {
-		const path = dataPath(id, Date.now());
+		const path = newDataPath(id);
 		await this.#write(path, json);
-		return `/api/boundaries/store/${path}`;
+		return path;
 	}
 
-	async deleteData(url: string) {
-		const path = url.replace(/^\/api\/boundaries\/store\//, '');
-		await rm(resolve(this.dir, path), { force: true });
-	}
-
-	/** Reads a data file for the local serving route; null if outside the folder or missing. */
 	async readData(path: string) {
-		const file = resolve(this.dir, path);
-		if (!file.startsWith(resolve(this.dir) + '/') || !file.endsWith('.geojson')) return null;
 		try {
-			return await readFile(file);
+			return new Response(await readFile(this.#file(path))).body;
 		} catch {
 			return null;
 		}
+	}
+
+	async deleteData(path: string) {
+		await rm(this.#file(path), { force: true });
 	}
 }
 
@@ -136,9 +150,6 @@ export function storeFromEnv(): BoundaryStore | null {
 	}
 	return cached.store;
 }
-
-export const isFsStore = (store: BoundaryStore | null): store is FsStore =>
-	store instanceof FsStore;
 
 const DAY = 24 * 60 * 60 * 1000;
 const MAX_AGE = 7 * DAY;

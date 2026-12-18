@@ -1,4 +1,4 @@
-import { error, redirect } from '@sveltejs/kit';
+import { error } from '@sveltejs/kit';
 import { readFile } from 'node:fs/promises';
 import {
 	BoundaryParamError,
@@ -19,7 +19,7 @@ const CACHE_HEADERS = {
 	'cache-control': 'public, max-age=3600, s-maxage=604800, stale-while-revalidate=86400'
 };
 
-export const GET: RequestHandler = async ({ params }) => {
+export const GET: RequestHandler = async ({ params, url }) => {
 	let country: string, level: number;
 	try {
 		({ country, level } = parseParams(params.country, params.level));
@@ -41,7 +41,20 @@ export const GET: RequestHandler = async ({ params }) => {
 	const store = storeFromEnv();
 	if (store && DEFAULT_LAYERS.some((l) => l.country === country && l.level === level)) {
 		const status = await store.getStatus(layerId(country, level));
-		if (status?.dataUrl) redirect(302, status.dataUrl);
+		const body = status?.dataPath ? await store.readData(status.dataPath) : null;
+		if (body) {
+			// Each refresh gets a new version, so a URL naming the current one never changes.
+			const current = url.searchParams.get('v') === status?.version;
+			return new Response(body, {
+				headers: {
+					'content-type': 'application/geo+json',
+					'cache-control': current
+						? 'public, max-age=31536000, s-maxage=31536000, immutable'
+						: 'public, max-age=60, s-maxage=60',
+					'x-boundary-source': 'store'
+				}
+			});
+		}
 		return new Response(JSON.stringify({ status: status?.state ?? 'refreshing' }), {
 			status: 503,
 			headers: {

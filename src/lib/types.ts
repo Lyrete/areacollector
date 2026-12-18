@@ -59,8 +59,8 @@ export type LayerInfo = {
 	version: string;
 	/** Deployment (boundary store) only: 'refreshing' while fetched in the background. */
 	status?: 'ready' | 'refreshing' | 'error';
-	/** Deployment only: where to download the data (a Vercel Blob URL). */
-	url?: string;
+	/** Deployment only: whether stored data exists (it may be refreshing or have failed since). */
+	hasData?: boolean;
 	/** Deployment only: why the last background refresh failed. */
 	error?: string;
 };
