@@ -12,5 +12,18 @@ export default defineConfig({
 			// a couple of concurrent queries per client; more just get rate-limited and retried).
 			prerender: { concurrency: 2 }
 		})
-	]
+	],
+	build: {
+		rolldownOptions: {
+			output: {
+				codeSplitting: {
+					// MapLibre (~1.1 MB minified, prebuilt) in its own long-cached chunk: app changes
+					// don't re-download it, and our own chunks stay small.
+					groups: [{ name: 'maplibre', test: /node_modules[\\/]maplibre-gl[\\/]/ }]
+				}
+			}
+		},
+		// Above MapLibre's chunk (~1,130 kB); anything else this big is worth a look.
+		chunkSizeWarningLimit: 1200
+	}
 });
