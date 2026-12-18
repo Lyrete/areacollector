@@ -1,20 +1,14 @@
-import { error } from '@sveltejs/kit';
+import { error, redirect } from '@sveltejs/kit';
 import { readFile } from 'node:fs/promises';
-import { DEFAULT_LAYERS } from '#lib/config.ts';
 import {
 	BoundaryParamError,
 	boundaryPath,
 	fetchBoundaries,
 	parseParams
 } from '#lib/server/boundaries.ts';
-import type { EntryGenerator, RequestHandler } from './$types';
-
-// The default layers are built once per deploy and served as static files from the CDN, so nobody
-// waits for Overpass. Any other layer still goes through the live handler below. If Overpass fails
-// during the build, the build fails (rather than deploying without boundaries).
-export const prerender = 'auto';
-export const entries: EntryGenerator = () =>
-	DEFAULT_LAYERS.map((l) => ({ country: l.country, level: String(l.level) }));
+import { layerId, DEFAULT_LAYERS } from '#lib/config.ts';
+import { storeFromEnv } from '#lib/server/boundary-store.ts';
+import type { RequestHandler } from './$types';
 
 // Overpass queries for a whole country can take a while.
 export const config = { maxDuration: 300 };
@@ -40,8 +34,25 @@ export const GET: RequestHandler = async ({ params }) => {
 		const body = await readFile(file);
 		return new Response(body, { headers: { ...CACHE_HEADERS, 'x-boundary-source': 'file' } });
 	} catch {
-		// Not cached locally (e.g. on Vercel): fall through to Overpass.
+		// Not cached locally (e.g. on Vercel).
 	}
+
+	// Default layers live in the boundary store (Vercel Blob), refreshed in the background.
+	const store = storeFromEnv();
+	if (store && DEFAULT_LAYERS.some((l) => l.country === country && l.level === level)) {
+		const status = await store.getStatus(layerId(country, level));
+		if (status?.dataUrl) redirect(302, status.dataUrl);
+		return new Response(JSON.stringify({ status: status?.state ?? 'refreshing' }), {
+			status: 503,
+			headers: {
+				'content-type': 'application/json',
+				'retry-after': '10',
+				'cache-control': 'no-store'
+			}
+		});
+	}
+
+	// Anything else: a live Overpass query.
 
 	try {
 		const fc = await fetchBoundaries(country, level, {

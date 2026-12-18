@@ -2,6 +2,7 @@
 	import UploadIcon from '@lucide/svelte/icons/upload';
 	import XIcon from '@lucide/svelte/icons/x';
 	import AlertCircleIcon from '@lucide/svelte/icons/circle-alert';
+	import LoaderIcon from '@lucide/svelte/icons/loader-circle';
 	import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw';
 	import * as Card from '#lib/components/ui/card/index.ts';
 	import * as Tabs from '#lib/components/ui/tabs/index.ts';
@@ -103,7 +104,7 @@
 		<Card.Title class="text-base">{APP_TITLE}</Card.Title>
 		{#if layers.catalogueError}
 			<p class="text-sm text-destructive">{layers.catalogueError}</p>
-		{:else if layerRows.length === 0}
+		{:else if layerRows.length === 0 && !layers.waiting.length && !layers.failed.length}
 			<p class="text-sm text-muted-foreground">
 				{layers.catalogue.length
 					? 'Loading layers…'
@@ -125,6 +126,32 @@
 				<Progress value={row.pct} class="h-1.5" />
 			</div>
 		{/each}
+		{#if layers.failed.length}
+			<Alert.Root variant="destructive">
+				<AlertCircleIcon />
+				<Alert.Title>Boundary data unavailable</Alert.Title>
+				<Alert.Description>
+					{#each layers.failed as l (l.id)}
+						<p>{l.label} ({countryName(l.country)}): {layers.errors[l.id]}</p>
+					{/each}
+					<p>It's retried automatically; try reloading in a few minutes.</p>
+				</Alert.Description>
+			</Alert.Root>
+		{/if}
+		{#if layers.waiting.length}
+			<Alert.Root role="status">
+				<LoaderIcon class="animate-spin" />
+				<Alert.Title>Updating boundary data</Alert.Title>
+				<Alert.Description>
+					<p>
+						Fetching {layers.waiting
+							.map((l) => `${l.label} (${countryName(l.country)})`)
+							.join(', ')} from OpenStreetMap. This takes a minute or two after an update; the map fills
+						in when it's done.
+					</p>
+				</Alert.Description>
+			</Alert.Root>
+		{/if}
 	</Card.Header>
 
 	<div class="space-y-3 px-4 pt-4">

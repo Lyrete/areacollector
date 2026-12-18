@@ -154,6 +154,11 @@
 										</Label>
 										{#if layers.loading[layer.id]}
 											<LoaderIcon class="size-3.5 animate-spin text-muted-foreground" />
+										{:else if layers.waiting.some((w) => w.id === layer.id)}
+											<LoaderIcon
+												class="size-3.5 animate-spin text-muted-foreground"
+												aria-label="Updating from OpenStreetMap"
+											/>
 										{:else if layers.errors[layer.id]}
 											<Badge variant="destructive" title={layers.errors[layer.id]}>error</Badge>
 										{:else if count}

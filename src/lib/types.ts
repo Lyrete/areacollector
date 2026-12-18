@@ -57,6 +57,12 @@ export type LayerInfo = {
 	features: number | null;
 	/** Changes when the layer's data changes; areas collected against another version are stale. */
 	version: string;
+	/** Deployment (boundary store) only: 'refreshing' while fetched in the background. */
+	status?: 'ready' | 'refreshing' | 'error';
+	/** Deployment only: where to download the data (a Vercel Blob URL). */
+	url?: string;
+	/** Deployment only: why the last background refresh failed. */
+	error?: string;
 };
 
 /** State of the server's background collector, pushed to the browser over /api/events. */

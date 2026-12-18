@@ -1,4 +1,10 @@
 {
 	"$schema": "https://openapi.vercel.sh/vercel.json",
-	"installCommand": "npx --yes $(node -p \"require('./package.json').packageManager\") install --frozen-lockfile"
+	"installCommand": "npx --yes $(node -p \"require('./package.json').packageManager\") install --frozen-lockfile",
+	"crons": [
+		{
+			"path": "/api/boundaries/refresh",
+			"schedule": "0 4 * * 1"
+		}
+	]
 }

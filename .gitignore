@@ -22,3 +22,5 @@ vite.config.ts.timestamp-*
 
 # Generated boundary data (fetch with `pnpm data:fetch`)
 /data
+.env
+.env.local

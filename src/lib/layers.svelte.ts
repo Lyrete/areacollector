@@ -41,6 +41,23 @@ class LayerStore {
 			.map((info) => ({ info, data: this.data[info.id] }))
 	);
 
+	/**
+	 * Enabled layers being fetched in the background by the deployment (boundary store) that have
+	 * no data to show yet. The catalogue is polled until they're ready.
+	 */
+	waiting = $derived(
+		this.catalogue.filter(
+			(l) => this.enabled.includes(l.id) && l.status === 'refreshing' && !this.data[l.id]
+		)
+	);
+	/** Enabled layers with nothing to show because loading (or the background refresh) failed. */
+	failed = $derived(
+		this.catalogue.filter(
+			(l) => this.enabled.includes(l.id) && !this.data[l.id] && this.errors[l.id]
+		)
+	);
+	#poll: ReturnType<typeof setTimeout> | undefined;
+
 	/** Layers added since the user last looked (dismissed the popup or opened the menu). */
 	newLayers = $derived.by(() => {
 		const seen = this.seen;
@@ -93,6 +110,16 @@ class LayerStore {
 			this.#save();
 		}
 		await Promise.all(this.enabled.filter((id) => ids.has(id)).map((id) => this.#load(id)));
+		this.#schedulePoll();
+	}
+
+	/** While an enabled layer is refreshing in the background, check again every 10 s. */
+	#schedulePoll() {
+		clearTimeout(this.#poll);
+		const refreshing = this.catalogue.some(
+			(l) => this.enabled.includes(l.id) && l.status === 'refreshing'
+		);
+		if (refreshing) this.#poll = setTimeout(() => void this.refreshCatalogue(), 10_000);
 	}
 
 	/** Marks every current layer as seen. Ids of layers that disappeared stay, so they don't come back as new. */
@@ -111,6 +138,7 @@ class LayerStore {
 		if (on && !this.enabled.includes(id)) {
 			this.enabled = [...this.enabled, id];
 			void this.#load(id);
+			this.#schedulePoll();
 		} else if (!on) {
 			this.enabled = this.enabled.filter((e) => e !== id);
 		}
@@ -141,10 +169,16 @@ class LayerStore {
 		const info = this.info(id);
 		if (!info || this.loading[id]) return;
 		if (this.data[id] && this.#loadedVersions[id] === info.version) return;
+		// Deployment: no data until the background refresh has stored some (see `waiting`).
+		if (info.status && !info.url) {
+			if (info.status === 'error') this.errors[id] = info.error ?? 'Background refresh failed';
+			else delete this.errors[id];
+			return;
+		}
 		this.loading[id] = true;
 		delete this.errors[id];
 		try {
-			const res = await fetch(boundariesUrl(info.country, info.level, info.version));
+			const res = await fetch(info.url ?? boundariesUrl(info.country, info.level, info.version));
 			if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
 			const fc = (await res.json()) as BoundaryCollection;
 			this.data = { ...this.data, [id]: fc };
