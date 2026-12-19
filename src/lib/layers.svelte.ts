@@ -3,6 +3,8 @@ import type { BoundaryCollection, LayerInfo } from './types';
 import type { CollectedEntry } from './store.svelte';
 
 const STORAGE_KEY = 'areacollector:layers';
+/** A tab coming back after this long rechecks the catalogue. */
+const RECHECK_AFTER = 10 * 60 * 1000;
 
 type Persisted = {
 	enabled: string[];
@@ -57,6 +59,8 @@ class LayerStore {
 		)
 	);
 	#poll: ReturnType<typeof setTimeout> | undefined;
+	/** When the catalogue was last loaded (for rechecking when the tab comes back). */
+	#loadedAt = 0;
 
 	/** Layers added since the user last looked (dismissed the popup or opened the menu). */
 	newLayers = $derived.by(() => {
@@ -79,8 +83,15 @@ class LayerStore {
 		}
 	}
 
-	/** Loads the catalogue, then the data of every enabled layer. */
+	/**
+	 * Loads the catalogue, then the data of every enabled layer. Afterwards, rechecks it when the tab
+	 * comes back after a while, so new layers and updated data show up in long-open tabs.
+	 */
 	init() {
+		document.addEventListener('visibilitychange', () => {
+			if (document.visibilityState === 'visible' && Date.now() - this.#loadedAt > RECHECK_AFTER)
+				void this.refreshCatalogue();
+		});
 		return this.refreshCatalogue();
 	}
 
@@ -94,6 +105,7 @@ class LayerStore {
 			if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
 			this.catalogue = (await res.json()).layers;
 			this.catalogueError = null;
+			this.#loadedAt = Date.now();
 		} catch (e) {
 			this.catalogueError = `Could not list boundary layers: ${e instanceof Error ? e.message : e}`;
 			return;

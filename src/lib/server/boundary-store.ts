@@ -30,6 +30,8 @@ export type LayerStatus = {
 	sourceSequence?: number;
 	/** Geofabrik's daily diffs up to this sequence were checked and didn't touch the boundaries. */
 	checkedSequence?: number;
+	/** Display name derived when the layer was built (layer-names.ts), for layers not in config.ts. */
+	name?: { label: string; unit: string };
 };
 
 export interface BoundaryStore {
@@ -49,6 +51,28 @@ export interface BoundaryStore {
 
 /** A country's boundary relations with their ways and nodes (osmium extract), from its last build. */
 export const basisPath = (country: string) => `boundaries/${country}/source.osm.pbf`;
+
+/**
+ * Every layer in the store, written by the Geofabrik upload script so the app can list them with one
+ * read (listing the store itself is a costlier Blob operation).
+ */
+const MANIFEST_PATH = 'boundaries/layers.json';
+
+export async function readManifest(store: BoundaryStore): Promise<string[]> {
+	const bytes = await store.readFile(MANIFEST_PATH);
+	if (!bytes) return [];
+	try {
+		const { layers } = JSON.parse(new TextDecoder().decode(bytes)) as { layers?: unknown };
+		return Array.isArray(layers) ? layers.filter((id) => typeof id === 'string') : [];
+	} catch {
+		return [];
+	}
+}
+
+export async function writeManifest(store: BoundaryStore, layers: string[]) {
+	const json = JSON.stringify({ layers, updatedAt: new Date().toISOString() });
+	await store.putFile(MANIFEST_PATH, new TextEncoder().encode(json));
+}
 
 const statusPath = (id: string) => `boundaries/${id.replace('-', '/')}.json`;
 /** "FI-8" for boundaries/FI/8.json; null for data files and anything else. */

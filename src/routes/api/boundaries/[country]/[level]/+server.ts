@@ -37,10 +37,19 @@ export const GET: RequestHandler = async ({ params, url }) => {
 		// Not cached locally (e.g. on Vercel).
 	}
 
-	// Default layers live in the boundary store (Vercel Blob), refreshed in the background.
+	// The boundary store (Vercel Blob): default layers (refreshed in the background) and any other
+	// layer uploaded there.
 	const store = storeFromEnv();
-	if (store && DEFAULT_LAYERS.some((l) => l.country === country && l.level === level)) {
-		const status = await store.getStatus(layerId(country, level));
+	const isDefault = DEFAULT_LAYERS.some((l) => l.country === country && l.level === level);
+	const status = store
+		? await store.getStatus(layerId(country, level)).catch((e) => {
+				// Default layers can't do without it; others still have Overpass.
+				if (isDefault) throw e;
+				console.warn(`[boundaries] could not read the status of ${layerId(country, level)}:`, e);
+				return null;
+			})
+		: null;
+	if (store && (isDefault || status?.dataPath)) {
 		const body = status?.dataPath ? await store.readData(status.dataPath) : null;
 		if (body) {
 			// Each refresh gets a new version, so a URL naming the current one never changes.

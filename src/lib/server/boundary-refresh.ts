@@ -31,6 +31,7 @@ export async function refreshLayer(store: BoundaryStore, country: string, level:
 				)
 		});
 		if (fc.features.length === 0) throw new Error(`Overpass returned no ${id} boundaries`);
+		if (await replacedMeanwhile(store, id, startedAt)) return;
 		const { unchanged, status } = await storeLayer(store, id, fc, {
 			previous,
 			startedAt,
@@ -42,6 +43,7 @@ export async function refreshLayer(store: BoundaryStore, country: string, level:
 	} catch (e) {
 		const error = e instanceof Error ? e.message : String(e);
 		console.error(`[refresh ${id}] failed:`, error);
+		if (await replacedMeanwhile(store, id, startedAt).catch(() => false)) return;
 		await store.setStatus(id, {
 			...keptFields(previous),
 			state: 'error',
@@ -50,6 +52,21 @@ export async function refreshLayer(store: BoundaryStore, country: string, level:
 			processing: PROCESSING_VERSION
 		});
 	}
+}
+
+/**
+ * Whether new data was stored while this refresh ran (a Geofabrik upload, or another refresh), so
+ * that its result, or its failure, mustn't overwrite the status. Every writer sets its own
+ * startedAt, so a ready status with another one is someone else's newer result.
+ */
+async function replacedMeanwhile(store: BoundaryStore, id: string, startedAt: string) {
+	const latest = await store.getStatus(id);
+	const replaced = latest?.state === 'ready' && !!latest.dataPath && latest.startedAt !== startedAt;
+	if (replaced)
+		console.log(
+			`[refresh ${id}] ${latest.source ?? 'another'} data was stored meanwhile (${latest.version}); keeping it`
+		);
+	return replaced;
 }
 
 /** What a refresh keeps from the previous status while it runs, and if it fails. */
@@ -61,7 +78,8 @@ const keptFields = (previous: LayerStatus | null) => ({
 	source: previous?.source,
 	sourceMd5: previous?.sourceMd5,
 	sourceSequence: previous?.sourceSequence,
-	checkedSequence: previous?.checkedSequence
+	checkedSequence: previous?.checkedSequence,
+	name: previous?.name
 });
 
 /**
@@ -77,13 +95,16 @@ export async function storeLayer(
 		startedAt = new Date().toISOString(),
 		source,
 		sourceMd5,
-		sourceSequence
+		sourceSequence,
+		name = previous?.name
 	}: {
 		previous: LayerStatus | null;
 		startedAt?: string;
 		source: NonNullable<LayerStatus['source']>;
 		sourceMd5?: string;
 		sourceSequence?: number;
+		/** Display name (kept from the previous status if not given). */
+		name?: LayerStatus['name'];
 	}
 ): Promise<{ unchanged: boolean; bytes: number; status: LayerStatus }> {
 	const json = JSON.stringify(fc);
@@ -109,7 +130,8 @@ export async function storeLayer(
 		processing: PROCESSING_VERSION,
 		source,
 		sourceMd5,
-		sourceSequence
+		sourceSequence,
+		name
 	};
 	await store.setStatus(id, status);
 	if (previous?.dataPath && previous.dataPath !== dataPath) {

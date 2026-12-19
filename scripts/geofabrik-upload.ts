@@ -40,8 +40,10 @@ import {
 	basisPath,
 	PROCESSING_VERSION,
 	storeFromEnv,
+	writeManifest,
 	type LayerStatus
 } from '../src/lib/server/boundary-store';
+import { deriveLayerName } from '../src/lib/server/layer-names';
 import { DATA_DIR } from '../src/lib/server/paths';
 import { createProgress, formatBytes, parseProgressArgs } from './lib/progress';
 
@@ -605,7 +607,7 @@ async function build({ country, levels, region, md5, previous }: Plan) {
 	for (const level of levels) {
 		const id = layerId(country, level);
 		progress.phase(`Simplifying ${id}`);
-		const { collection } = buildBoundaries(raw, country, level);
+		const { collection, tagTally } = buildBoundaries(raw, country, level);
 		progress.end(`${collection.features.length} boundaries`);
 		// osmium skips relations whose polygons it can't build: broken in OSM (the Overpass path
 		// would keep them as they are), or cut off at the extract's edge (often a neighbour's).
@@ -625,11 +627,18 @@ async function build({ country, levels, region, md5, previous }: Plan) {
 			process.exitCode = 1;
 			continue;
 		}
+		// A display name for layers config.ts doesn't name (Wikidata, then OSM tags; never fails).
+		progress.phase(`Naming ${id}`);
+		const derived = await deriveLayerName(collection.features, country, tagTally, {
+			warn: (message) => progress.log(`${id}: ${message}`)
+		});
+		progress.end(derived?.label ?? 'no name found');
 		const { unchanged, bytes, status } = await storeLayer(store, id, collection, {
 			previous: previous.get(level) ?? null,
 			source: 'geofabrik',
 			sourceMd5: md5,
-			sourceSequence
+			sourceSequence,
+			name: derived ? { label: derived.label, unit: derived.unit } : undefined
 		});
 		progress.log(
 			`${id}: ${unchanged ? 'unchanged' : 'stored'} · ${collection.features.length} boundaries · ${formatBytes(bytes)} · ${status.version}`
@@ -743,11 +752,25 @@ const downloadErrors = await downloadAll([...toDownload.values()]);
 if (downloadErrors.size) process.exitCode = 1;
 
 // 3. Build and store each country's layers.
+let built = 0;
 for (const plan of plans) {
 	if (downloadErrors.has(plan.region)) continue;
 	try {
 		await build(plan);
+		built++;
 	} catch (e) {
 		failed(plan.country, e);
+	}
+}
+
+// 4. The list of layers the app shows (boundaries/layers.json), when something was (re)built.
+if (built) {
+	try {
+		const store = storeFromEnv({ explicitToken: true })!;
+		const layers = await step('Blob store', store.listLayers());
+		await step('Blob store', writeManifest(store, layers));
+		progress.log(`Layer list for the app: ${layers.join(', ')}`);
+	} catch (e) {
+		failed('Layer list', e);
 	}
 }
