@@ -15,6 +15,7 @@
 	import { Separator } from '#lib/components/ui/separator/index.ts';
 	import { countryName, flag } from '#lib/geo.ts';
 	import { layers } from '#lib/layers.svelte.ts';
+	import { format } from '#lib/format.svelte.ts';
 	import type { CollectedEntry } from '#lib/store.svelte.ts';
 	import type { LayerInfo } from '#lib/types.ts';
 
@@ -55,7 +56,9 @@
 	function countLabel(id: string) {
 		const s = layers.stats(id, collected);
 		if (s.total === null) return null;
-		return s.collected === null ? `${s.total}` : `${s.collected}/${s.total}`;
+		return s.collected === null
+			? format.count(s.total)
+			: `${format.count(s.collected)}/${format.count(s.total)}`;
 	}
 </script>
 

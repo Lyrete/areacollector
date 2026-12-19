@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { format } from '#lib/format.svelte.ts';
 	import UploadIcon from '@lucide/svelte/icons/upload';
 	import XIcon from '@lucide/svelte/icons/x';
 	import AlertCircleIcon from '@lucide/svelte/icons/circle-alert';
@@ -64,7 +65,6 @@
 	let fileInput: HTMLInputElement;
 
 	const collator = new Intl.Collator(undefined, { sensitivity: 'base' });
-	const dateFmt = (iso: string) => new Date(iso).toLocaleDateString();
 
 	/** Per visible layer: progress and the collected areas, sorted by name. */
 	const layerRows = $derived(
@@ -119,8 +119,10 @@
 						<span class="text-xs text-muted-foreground">{countryName(row.info.country)}</span>
 					</span>
 					<span class="shrink-0 tabular-nums">
-						<strong>{row.items.length}</strong>
-						<span class="text-muted-foreground">/ {row.total} · {row.pct.toFixed(1)}%</span>
+						<strong>{format.count(row.items.length)}</strong>
+						<span class="text-muted-foreground">
+							/ {format.count(row.total)} · {format.percent(row.pct / 100)}
+						</span>
 					</span>
 				</div>
 				<Progress value={row.pct} class="h-1.5" />
@@ -219,9 +221,9 @@
 						<span>{c.name}</span>
 						<span class="flex items-center gap-1.5 text-xs text-muted-foreground">
 							<Badge variant="secondary" class="tabular-nums">
-								{c.activities.length} activities
+								{format.count(c.activities.length)} activities
 							</Badge>
-							{#if c.syncedAt}synced {dateFmt(c.syncedAt)}{/if}
+							{#if c.syncedAt}synced {format.date(c.syncedAt)}{/if}
 						</span>
 					</div>
 				{/each}
@@ -230,7 +232,9 @@
 						<p class="flex items-center gap-1.5 text-xs text-muted-foreground">
 							<RefreshCwIcon class="size-3 animate-spin" />
 							Collecting areas ({collector.layers.join(', ')})
-							<span class="ml-auto tabular-nums">{collector.done}/{collector.total}</span>
+							<span class="ml-auto tabular-nums">
+								{format.count(collector.done)}/{format.count(collector.total)}
+							</span>
 						</p>
 						<Progress
 							value={collector.total ? (collector.done / collector.total) * 100 : 0}
@@ -246,8 +250,8 @@
 
 	<Tabs.Root value="collected" class="mt-3 flex min-h-0 flex-1 flex-col gap-0">
 		<Tabs.List class="mx-4">
-			<Tabs.Trigger value="collected">Collected ({collectedCount})</Tabs.Trigger>
-			<Tabs.Trigger value="tracks">Tracks ({tracks.length})</Tabs.Trigger>
+			<Tabs.Trigger value="collected">Collected ({format.count(collectedCount)})</Tabs.Trigger>
+			<Tabs.Trigger value="tracks">Tracks ({format.count(tracks.length)})</Tabs.Trigger>
 		</Tabs.List>
 
 		<Tabs.Content value="collected" class="flex min-h-0 flex-1 flex-col">
@@ -281,7 +285,7 @@
 							>
 								<span class="truncate">{p.name}</span>
 								<span class="text-xs text-muted-foreground tabular-nums">
-									{dateFmt(collected[p.id].firstDate)}
+									{format.date(collected[p.id].firstDate)}
 								</span>
 							</Button>
 						{/each}
@@ -304,7 +308,7 @@
 							>
 								<span class="block truncate">{t.name}</span>
 								<span class="text-xs text-muted-foreground">
-									{dateFmt(t.date)} · {t.boundaryIds.length} areas
+									{format.date(t.date)} · {format.count(t.boundaryIds.length)} areas
 								</span>
 							</button>
 							<Tooltip.Root>

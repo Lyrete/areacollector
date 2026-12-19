@@ -5,7 +5,9 @@
 	import MonitorIcon from '@lucide/svelte/icons/monitor';
 	import * as Popover from '#lib/components/ui/popover/index.ts';
 	import * as ToggleGroup from '#lib/components/ui/toggle-group/index.ts';
+	import * as Select from '#lib/components/ui/select/index.ts';
 	import { theme, type ThemePreference } from '#lib/theme.svelte.ts';
+	import { format, FORMAT_CHOICES } from '#lib/format.svelte.ts';
 
 	const themes: { value: ThemePreference; label: string; icon: typeof SunIcon }[] = [
 		{ value: 'light', label: 'Light', icon: SunIcon },
@@ -44,6 +46,31 @@
 						</ToggleGroup.Item>
 					{/each}
 				</ToggleGroup.Root>
+			</section>
+			<section class="flex flex-col gap-2">
+				<h3 id="settings-format" class="text-xs text-muted-foreground">Number &amp; date format</h3>
+				<Select.Root
+					type="single"
+					value={format.preference}
+					onValueChange={(v) => v && format.set(v)}
+				>
+					<Select.Trigger class="w-full" aria-labelledby="settings-format">
+						{FORMAT_CHOICES.find((c) => c.value === format.preference)?.label}
+						<span class="ml-auto text-xs text-muted-foreground tabular-nums">
+							{format.sample(format.preference)}
+						</span>
+					</Select.Trigger>
+					<Select.Content>
+						{#each FORMAT_CHOICES as choice (choice.value)}
+							<Select.Item value={choice.value} label={choice.label}>
+								{choice.label}
+								<span class="ml-auto pl-3 text-xs text-muted-foreground tabular-nums">
+									{format.sample(choice.value)}
+								</span>
+							</Select.Item>
+						{/each}
+					</Select.Content>
+				</Select.Root>
 			</section>
 		</div>
 	</Popover.Content>

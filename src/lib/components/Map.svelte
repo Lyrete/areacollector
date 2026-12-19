@@ -32,6 +32,7 @@
 		trackLinePaint
 	} from '#lib/map-style.ts';
 	import { theme, type ResolvedTheme } from '#lib/theme.svelte.ts';
+	import { format } from '#lib/format.svelte.ts';
 	import SettingsMenu from '#lib/components/SettingsMenu.svelte';
 
 	type VisibleLayer = { info: LayerInfo; data: BoundaryCollection };
@@ -313,7 +314,7 @@
 							: '') +
 						'<br>' +
 						(entry
-							? `Collected ${new Date(entry.firstDate).toLocaleDateString()}`
+							? `Collected ${format.date(entry.firstDate)}`
 							: '<span class="popup-muted">Not collected</span>')
 				)
 				.addTo(m);
