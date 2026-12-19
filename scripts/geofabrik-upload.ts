@@ -7,6 +7,8 @@
  *   pnpm data:geofabrik FI-8 SE-7            only these layers (FIN-8 or finland-8 work too)
  *   pnpm data:geofabrik --force              rebuild without checking for changes
  *   pnpm data:geofabrik --full               rebuild changed countries from the extract, not by patching
+ *   pnpm data:geofabrik --reprocess          rebuild from the stored boundaries, patched to today
+ *                                            (downloads only if they can't be used)
  *   pnpm data:geofabrik --check --output f   only decide which layers need a rebuild (JSON to f)
  *   pnpm data:geofabrik FI-8 --input x.pbf   use a local extract instead of downloading
  *   pnpm data:geofabrik --local              also write data/boundaries/<CC>/<LEVEL>.geojson

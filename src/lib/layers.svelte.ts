@@ -215,9 +215,20 @@ class LayerStore {
 		this.loading[id] = true;
 		delete this.errors[id];
 		try {
-			const res = await fetch(boundariesUrl(info.country, info.level, info.version));
-			if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
-			const fc = decodeBoundaries(await res.json());
+			const url = boundariesUrl(info.country, info.level, info.version);
+			const get = async (cache: RequestCache) => {
+				const res = await fetch(url, { cache });
+				if (!res.ok)
+					throw Object.assign(new Error(`${res.status} ${await res.text()}`), { http: true });
+				return decodeBoundaries(await res.json());
+			};
+			// A versioned URL is cached for a year (immutable), so a bad copy (e.g. one fetched while
+			// a deployment was changing the format) would stick: if it doesn't parse, fetch it once
+			// more past the browser's cache, which also replaces the cached copy.
+			const fc = await get('default').catch((e) => {
+				if ((e as { http?: boolean }).http) throw e;
+				return get('reload');
+			});
 			this.data = { ...this.data, [id]: fc };
 			this.#loadedVersions[id] = info.version;
 			this.onLoaded?.(id, fc, info.version);

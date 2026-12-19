@@ -244,7 +244,39 @@ export async function decide(country: string, levels: number[]): Promise<Decisio
 		return { country, levels, rebuild: false, reason, restore };
 	};
 
+	/**
+	 * A rebuild from the stored boundaries (with the daily diffs since applied), if they can be
+	 * brought up to date; otherwise from the extract, saying why.
+	 */
+	const fromBasis = async (why: string): Promise<Decision> => {
+		const full = (problem: string) => rebuild(`${why} (full download: ${problem})`);
+		const basisBytes = await step('Blob store', store.readFile(basisPath(country)));
+		if (!basisBytes) return full('no stored boundaries');
+		const basis = resolve(CACHE_DIR, 'check', country, 'basis.osm.pbf');
+		await mkdir(dirname(basis), { recursive: true });
+		await writeFile(basis, basisBytes);
+		const from = await sequenceOf(basis);
+		if (from === undefined) return full('the stored boundaries have no sequence number');
+		if (!extract!.updates) return full('Geofabrik has no daily diffs for this region');
+		const state = await step('Geofabrik', fetchText(`${extract!.updates}/state.txt`));
+		const current = Number(/^sequenceNumber=(\d+)/m.exec(state)?.[1]);
+		if (!Number.isFinite(current)) throw new Error(`Unreadable state.txt for ${extract!.id}`);
+		let source = { kind: 'patch' as const, pbf: basis, sequence: from };
+		let reason = `${why}: from the stored boundaries (current at ${from})`;
+		if (current > from) {
+			progress.phase(`Checking ${country}: applying the diffs to the stored boundaries`);
+			const patch = await patchBasis(country, extract!, basis, levels, current);
+			if ('fallback' in patch) return full(patch.fallback);
+			source = { kind: 'patch', pbf: patch.pbf, sequence: current };
+			reason = `${why}: from the stored boundaries, patched with ${diffRange(from, current)}`;
+		}
+		progress.end(`rebuild: ${reason}`);
+		const plan = { country, levels, source, previous, backups };
+		return { country, levels, rebuild: true, reason, plan };
+	};
+
 	if (flags.has('--force')) return rebuild('--force');
+	if (flags.has('--reprocess')) return fromBasis('--reprocess');
 	const statuses = levels.map(lastBuild);
 	const missing = levels.filter((l) => !lastBuild(l)?.dataPath);
 	if (missing.length)

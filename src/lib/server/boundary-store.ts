@@ -7,7 +7,13 @@ import { dirname, resolve } from 'node:path';
  * Without either, the app works as before: local files, then live Overpass.
  */
 
-/** Bump when boundary processing changes: every stored layer then counts as outdated. */
+/**
+ * Bump only when the stored boundary basis (boundaries/<CC>/source.osm.pbf, see the Geofabrik upload
+ * script) would hold different data: every stored layer then counts as outdated, and Geofabrik layers
+ * are rebuilt from full extract downloads (Overpass layers are refreshed by the site). For changes
+ * that only affect the generated layers (simplification, encoding, naming), don't bump it; rebuild
+ * them with `pnpm data:geofabrik:docker --reprocess` instead, which reuses the stored basis.
+ */
 export const PROCESSING_VERSION = 1;
 
 export type LayerStatus = {

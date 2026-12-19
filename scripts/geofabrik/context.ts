@@ -29,13 +29,26 @@ for (let i = 0; i < rest.length; i++) {
 	} else if (a === '--jobs') {
 		jobs = Number(rest[++i]);
 		if (!Number.isInteger(jobs) || jobs < 1 || jobs > 4) fail('--jobs takes 1 to 4');
-	} else if (['--force', '--full', '--local', '--check', '--delete', '--hard', '--yes'].includes(a))
+	} else if (
+		[
+			'--force',
+			'--full',
+			'--local',
+			'--check',
+			'--reprocess',
+			'--delete',
+			'--hard',
+			'--yes'
+		].includes(a)
+	)
 		flags.add(a);
 	else if (a.startsWith('--')) fail(`Unknown option ${a}`);
 	else ids.push(a);
 }
 if (flags.has('--delete')) {
-	const building = ['--force', '--full', '--local', '--check'].filter((f) => flags.has(f));
+	const building = ['--force', '--full', '--local', '--check', '--reprocess'].filter((f) =>
+		flags.has(f)
+	);
 	if (input) building.push('--input');
 	if (output) building.push('--output');
 	if (building.length) fail(`--delete doesn't go with ${building.join(', ')}`);
@@ -43,6 +56,12 @@ if (flags.has('--delete')) {
 	const deleting = ['--hard', '--yes'].filter((f) => flags.has(f));
 	if (deleting.length)
 		fail(`${deleting.join(' and ')} only go${deleting.length === 1 ? 'es' : ''} with --delete`);
+}
+if (flags.has('--reprocess')) {
+	const other = ['--force', '--full'].filter((f) => flags.has(f));
+	if (input) other.push('--input');
+	if (other.length)
+		fail(`--reprocess rebuilds from the stored boundaries; it doesn't go with ${other.join(', ')}`);
 }
 
 export function fail(msg: string): never {
