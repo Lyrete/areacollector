@@ -338,7 +338,17 @@
 							>
 								<span class="block truncate">{t.name}</span>
 								<span class="text-xs text-muted-foreground">
-									{format.date(t.date)} · {format.count(t.boundaryIds.length)} areas
+									<span
+										class={cn(t.dateSource && t.dateSource !== 'track' && 'italic')}
+										title={t.dateSource === 'file'
+											? 'Date of the file (the track has no times)'
+											: t.dateSource === 'upload'
+												? 'Upload date (no date in the track or file)'
+												: undefined}
+									>
+										{format.date(t.date)}
+									</span>
+									· {format.count(t.boundaryIds.length)} areas
 								</span>
 							</button>
 							<Tooltip.Root>

@@ -1,5 +1,6 @@
 import { simplify } from '@turf/turf';
 import { unionIds, type LayerAreas } from './areas';
+import type { TimeSource } from './tracks';
 import type { RemoteConnectorData, TrackCollection } from './types';
 
 export type StoredTrack = {
@@ -7,6 +8,8 @@ export type StoredTrack = {
 	name: string;
 	/** Track start time if known, otherwise when it was added. */
 	date: string;
+	/** Where `date` came from (missing: saved before this was recorded). */
+	dateSource?: TimeSource;
 	addedAt: string;
 	/** Boundary ids this track passes through (union of `areas`). */
 	boundaryIds: string[];
@@ -85,12 +88,19 @@ class CollectionStore {
 		}
 	}
 
-	addTrack(input: { name: string; time?: string; lines: TrackCollection; areas: LayerAreas }) {
+	addTrack(input: {
+		name: string;
+		time?: string;
+		timeSource?: TimeSource;
+		lines: TrackCollection;
+		areas: LayerAreas;
+	}) {
 		const now = new Date().toISOString();
 		this.tracks.push({
 			id: crypto.randomUUID(),
 			name: input.name,
 			date: input.time ?? now,
+			dateSource: input.time ? (input.timeSource ?? 'track') : 'upload',
 			addedAt: now,
 			areas: input.areas,
 			boundaryIds: unionIds(input.areas),
