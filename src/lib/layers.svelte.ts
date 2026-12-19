@@ -1,4 +1,5 @@
 import { boundariesUrl, DEFAULT_LAYERS, layerId } from './config';
+import { decodeBoundaries } from './boundary-format';
 import type { BoundaryCollection, LayerInfo } from './types';
 import type { CollectedEntry } from './store.svelte';
 
@@ -192,7 +193,7 @@ class LayerStore {
 		try {
 			const res = await fetch(boundariesUrl(info.country, info.level, info.version));
 			if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
-			const fc = (await res.json()) as BoundaryCollection;
+			const fc = decodeBoundaries(await res.json());
 			this.data = { ...this.data, [id]: fc };
 			this.#loadedVersions[id] = info.version;
 			this.onLoaded?.(id, fc, info.version);

@@ -7,7 +7,7 @@ import {
 	parseParams
 } from '#lib/server/boundaries.ts';
 import { layerId, DEFAULT_LAYERS } from '#lib/config.ts';
-import { storeFromEnv } from '#lib/server/boundary-store.ts';
+import { isGzipped, storeFromEnv } from '#lib/server/boundary-store.ts';
 import type { RequestHandler } from './$types';
 
 // Overpass queries for a whole country can take a while.
@@ -54,9 +54,18 @@ export const GET: RequestHandler = async ({ params, url }) => {
 		if (body) {
 			// Each refresh gets a new version, so a URL naming the current one never changes.
 			const current = url.searchParams.get('v') === status?.version;
+			// Gzipped TopoJSON goes out as stored (streamed, so even large layers fit; see
+			// MAX_LAYER_BYTES); every browser decodes gzip. Older layers are plain GeoJSON.
+			const gzipped = isGzipped(status!.dataPath!);
 			return new Response(body, {
 				headers: {
-					'content-type': 'application/geo+json',
+					...(gzipped
+						? {
+								'content-type': 'application/json',
+								'content-encoding': 'gzip',
+								vary: 'accept-encoding'
+							}
+						: { 'content-type': 'application/geo+json' }),
 					'cache-control': current
 						? 'public, max-age=31536000, s-maxage=31536000, immutable'
 						: 'public, max-age=60, s-maxage=60',

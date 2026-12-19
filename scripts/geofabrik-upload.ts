@@ -25,13 +25,14 @@
  *
  * Store: BLOB_READ_WRITE_TOKEN (Vercel Blob), or BOUNDARY_STORE_DIR (a folder, for testing).
  */
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream, createWriteStream, existsSync } from 'node:fs';
 import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, resolve } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { booleanPointInPolygon, pointOnFeature } from '@turf/turf';
 import type { Feature, MultiPolygon, Polygon } from 'geojson';
@@ -384,12 +385,18 @@ async function downloadAll(items: { region: string; md5: string }[]) {
 type ExportedFeature = Feature<Polygon | MultiPolygon, Record<string, string>>;
 
 /** Boundary relations of the extract, assembled into polygons by osmium. */
-async function extractBoundaries(country: string, pbf: string, sequence?: number) {
+async function extractBoundaries(
+	country: string,
+	pbf: string,
+	levels: number[],
+	sequence?: number
+) {
 	const filtered = resolve(CACHE_DIR, `${country}-boundaries.osm.pbf`);
+	const leveled = resolve(CACHE_DIR, `${country}-levels.osm.pbf`);
 	const exported = resolve(CACHE_DIR, `${country}-boundaries.geojsonseq`);
 	await mkdir(CACHE_DIR, { recursive: true });
 	progress.phase(`Filtering boundary relations (${country})`);
-	// Keeps the relations' member ways and nodes too.
+	// Every admin level, kept as the basis of the next update (with its relations' ways and nodes).
 	await run('osmium', [
 		'tags-filter',
 		pbf,
@@ -400,54 +407,69 @@ async function extractBoundaries(country: string, pbf: string, sequence?: number
 		// The basis of the next update: which diffs to apply to it.
 		...(sequence === undefined ? [] : [`--output-header=${SEQUENCE_HEADER}=${sequence}`])
 	]);
+	// Only the levels this build needs (plus the border, and the regions as its fallback): a big
+	// country's every level in full detail is gigabytes of GeoJSON.
+	await atLevels(filtered, leveled, [...levels, ...REGION_LEVELS]);
 	progress.end();
 	progress.phase(`Assembling polygons (${country})`);
-	await run(
-		'osmium',
-		[
-			'export',
-			filtered,
-			'-f',
-			'geojsonseq',
-			'--geometry-types=polygon',
-			'-a',
-			'type,id',
-			'-o',
-			exported,
-			'--overwrite'
-		],
-		{ maxBuffer: 64 * 1024 * 1024 }
-	);
-	const features = (await readFile(exported, 'utf8'))
-		.split('\n')
+	await run('osmium', [
+		'export',
+		leveled,
+		'-f',
+		'geojsonseq',
+		'--geometry-types=polygon',
+		'-a',
+		'type,id',
+		'-o',
+		exported,
+		'--overwrite'
+	]);
+	// Line by line: one string of it all can exceed what V8 allows (France: "Invalid string length").
+	const features: ExportedFeature[] = [];
+	for await (const raw of createInterface({
+		input: createReadStream(exported),
+		crlfDelay: Infinity
+	})) {
 		// geojsonseq records start with an ASCII record separator.
-		.map((line) => (line.startsWith('\u001e') ? line.slice(1) : line).trim())
-		.filter(Boolean)
-		.map((line) => JSON.parse(line) as ExportedFeature)
-		.filter((f) => f.properties['@type'] === 'relation');
-	// Every boundary relation, assembled or not (OPL: one object per line, tags after " T").
-	const { stdout } = await run('osmium', ['cat', filtered, '-t', 'relation', '-f', 'opl'], {
-		maxBuffer: 256 * 1024 * 1024
-	});
+		const line = (raw.startsWith('\u001e') ? raw.slice(1) : raw).trim();
+		if (!line) continue;
+		const f = JSON.parse(line) as ExportedFeature;
+		if (f.properties['@type'] === 'relation') features.push(f);
+	}
 	// Relations cut off at the extract's edge (usually a neighbour's, with only some of its ways in
 	// the extract): a member way is missing, or misses nodes. check-refs names each missing object
 	// once (with the first relation using it), so match the relations' members against them.
 	const incomplete = new Set(
-		(await missingRefs(filtered)).flatMap(({ missing, by }) =>
+		(await missingRefs(leveled)).flatMap(({ missing, by }) =>
 			missing[0] === 'w' ? [missing] : by[0] === 'w' ? [by] : []
 		)
 	);
-	const relations = stdout
-		.split('\n')
-		.filter((line) => line.startsWith('r'))
-		.map((line) => {
-			const id = line.slice(1, line.indexOf(' '));
-			const ways = / M(\S*)/.exec(line)?.[1].match(/w\d+(?=@)/g) ?? [];
-			const cutOff = ways.some((w) => incomplete.has(w));
-			return { id, tags: oplTags(line), cutOff };
-		});
+	// Every boundary relation at these levels, assembled or not (OPL: one object per line).
+	const relations: { id: string; tags: Record<string, string>; cutOff: boolean }[] = [];
+	await osmiumLines(['cat', leveled, '-t', 'relation', '-f', 'opl'], (line) => {
+		if (!line.startsWith('r')) return;
+		const id = line.slice(1, line.indexOf(' '));
+		const ways = / M(\S*)/.exec(line)?.[1].match(/w\d+(?=@)/g) ?? [];
+		relations.push({ id, tags: oplTags(line), cutOff: ways.some((w) => incomplete.has(w)) });
+	});
 	progress.end(`${features.length} of ${relations.length} boundary relations assembled`);
 	return { features, relations, filtered };
+}
+
+/** Runs osmium, handing each line of its output to `onLine` (no limit on the output's size). */
+async function osmiumLines(args: string[], onLine: (line: string) => void, okCodes = [0]) {
+	const child = spawn('osmium', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+	let stderr = '';
+	child.stderr.on('data', (d) => (stderr = (stderr + d).slice(-2000)));
+	const exited = new Promise<number>((done, fail) => {
+		child.on('error', fail);
+		child.on('close', (code) => done(code ?? 1));
+	});
+	for await (const line of createInterface({ input: child.stdout, crlfDelay: Infinity }))
+		onLine(line);
+	const code = await exited;
+	if (!okCodes.includes(code))
+		throw new Error(`osmium ${args[0]} failed (exit ${code}): ${stderr.trim()}`);
 }
 
 /** Tags of an OPL line ("… Tkey=value,key2=value2 …", special characters as %hex%). */
@@ -472,13 +494,30 @@ function inCountry(country: string, features: ExportedFeature[]) {
 	const border = features.find(
 		(f) => f.properties.admin_level === '2' && f.properties['ISO3166-1'] === country
 	);
-	if (!border) {
+	// The border relation often can't be assembled when the extract leaves part of the country out
+	// (Spain without the Canaries): then the country's regions (ISO3166-2=ES-…) stand in for it.
+	const regions = border
+		? []
+		: features.filter(
+				(f) =>
+					REGION_LEVELS.includes(Number(f.properties.admin_level)) &&
+					f.properties['ISO3166-2']?.startsWith(`${country}-`)
+			);
+	const areas = border ? [border] : regions;
+	if (!areas.length) {
 		progress.log(
-			`${country}: the country's own border (admin_level=2, ISO3166-1=${country}) isn't in the extract; keeping every boundary`
+			`${country}: neither the country's border (admin_level=2, ISO3166-1=${country}) nor its regions (admin_level 3–4, ISO3166-2=${country}-…) are in the extract; keeping every boundary`
 		);
 		return features;
 	}
-	return features.filter((f) => booleanPointInPolygon(pointOnFeature(f), border));
+	if (!border)
+		progress.log(
+			`${country}: the country's border isn't in the extract (cut off); using its ${regions.length} regions (ISO3166-2=${country}-…) instead`
+		);
+	return features.filter((f) => {
+		const point = pointOnFeature(f);
+		return areas.some((a) => booleanPointInPolygon(point, a));
+	});
 }
 
 type Plan = {
@@ -538,6 +577,8 @@ const diffRange = (from: number, to: number) =>
 	to === from + 1 ? `diff ${to}` : `diffs ${from + 1}–${to}`;
 
 const BORDER_LEVEL = 2; // the country's border, used to keep boundaries inside the country
+/** The country's regions: its area when the border relation is cut off (see inCountry). */
+const REGION_LEVELS = [3, 4];
 const SEQUENCE_HEADER = 'osmosis_replication_sequence_number';
 
 /** The relations at our levels (and the border) with their ways and nodes, as `out`. */
@@ -562,17 +603,16 @@ async function missingGeometry(pbf: string) {
 /** Every reference the file can't resolve, as { missing: 'w11', by: 'r100' }. */
 async function missingRefs(pbf: string) {
 	// check-refs exits with 1 when something is missing, and lists it as "w11 in r100".
-	const { stdout } = await run('osmium', ['check-refs', '-r', '--show-ids', pbf], {
-		maxBuffer: 256 * 1024 * 1024
-	}).catch((e: { code?: number; stdout?: string }) => {
-		if (e.code !== 1 || e.stdout === undefined) throw e;
-		return { stdout: e.stdout };
-	});
-	return stdout
-		.split('\n')
-		.map((line) => /^([nwr]\d+) in ([wr]\d+)$/.exec(line.trim()))
-		.filter((m) => m !== null)
-		.map(([, missing, by]) => ({ missing, by }));
+	const refs: { missing: string; by: string }[] = [];
+	await osmiumLines(
+		['check-refs', '-r', '--show-ids', pbf],
+		(line) => {
+			const m = /^([nwr]\d+) in ([wr]\d+)$/.exec(line.trim());
+			if (m) refs.push({ missing: m[1], by: m[2] });
+		},
+		[0, 1]
+	);
+	return refs;
 }
 
 /**
@@ -784,7 +824,7 @@ async function build({ country, levels, source, previous }: Plan) {
 	const store = storeFromEnv({ explicitToken: true })!;
 	const pbf = source.kind === 'patch' ? source.pbf : (input ?? extractFile(source.region));
 	const sourceSequence = source.kind === 'patch' ? source.sequence : await sequenceOf(pbf);
-	const extracted = await extractBoundaries(country, pbf, sourceSequence);
+	const extracted = await extractBoundaries(country, pbf, levels, sourceSequence);
 	const features = inCountry(country, extracted.features);
 	const raw: RawBoundary[] = features.map((f) => ({
 		relationId: f.properties['@id'],

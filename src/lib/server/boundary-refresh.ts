@@ -1,4 +1,9 @@
 import { createHash } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
+import type { FeatureCollection } from 'geojson';
+import { quantize } from 'topojson-client';
+import { topology } from 'topojson-server';
+import type { Objects, Topology } from 'topojson-specification';
 import { waitUntil } from '@vercel/functions';
 import { DEFAULT_LAYERS, layerId } from '../config';
 import { fetchBoundaries } from './boundaries';
@@ -107,19 +112,18 @@ export async function storeLayer(
 		name?: LayerStatus['name'];
 	}
 ): Promise<{ unchanged: boolean; bytes: number; status: LayerStatus }> {
-	const json = JSON.stringify(fc);
-	// The app serves the data from a Vercel Function, whose responses are capped at 4.5 MB.
-	const bytes = Buffer.byteLength(json);
+	const { text, gzipped } = encodeBoundaries(fc);
+	const bytes = gzipped.byteLength;
 	if (bytes > MAX_LAYER_BYTES)
 		throw new Error(
-			`${id} is ${(bytes / 1e6).toFixed(1)} MB, too large to serve (limit ${(MAX_LAYER_BYTES / 1e6).toFixed(1)} MB); it needs splitting or compression`
+			`${id} is ${(bytes / 1e6).toFixed(1)} MB compressed, too large to serve (limit ${(MAX_LAYER_BYTES / 1e6).toFixed(1)} MB); it needs splitting`
 		);
 	// The version follows the content: an unchanged layer keeps its version, so clients
 	// don't re-match their tracks and cached responses stay valid.
-	const hash = createHash('sha256').update(json).digest('hex').slice(0, 12);
+	const hash = createHash('sha256').update(text).digest('hex').slice(0, 12);
 	const version = `store-${hash}`;
 	const unchanged = version === previous?.version && !!previous.dataPath;
-	const dataPath = unchanged ? previous.dataPath! : await store.putData(id, json, hash);
+	const dataPath = unchanged ? previous.dataPath! : await store.putData(id, gzipped, hash);
 	const status: LayerStatus = {
 		state: 'ready',
 		dataPath,
@@ -142,8 +146,28 @@ export async function storeLayer(
 	return { unchanged, bytes, status };
 }
 
-/** Just under the 4.5 MB Vercel Function response limit. Overridable for testing. */
-const MAX_LAYER_BYTES = Number(process.env.MAX_LAYER_BYTES) || 4.4e6;
+/**
+ * Largest compressed layer to store. The data route streams it from Blob, and Vercel's guidance is
+ * that streamed responses aren't held to the 4.5 MB Function response limit (its limits page
+ * doesn't say so outright). If that's wrong, a layer over 4.5 MB fails to load in the app with
+ * FUNCTION_RESPONSE_PAYLOAD_TOO_LARGE. TopoJSON keeps even France's communes far below either.
+ * Overridable for testing.
+ */
+const MAX_LAYER_BYTES = Number(process.env.MAX_LAYER_BYTES) || 20e6;
+
+/** Grid step of the stored coordinates: ~10 m, ten times finer than the simplification (~0.001°). */
+const PRECISION_DEG = 1e-4;
+
+/** A layer as stored: TopoJSON (see boundary-format.ts), quantized to PRECISION_DEG, and gzipped. */
+export function encodeBoundaries(fc: BoundaryCollection) {
+	// Same cast as boundaries.ts: the topojson typings disagree on the properties type.
+	const topo = topology({ b: fc as FeatureCollection }) as unknown as Topology<Objects<object>>;
+	// Steps across the layer's extent for the fixed precision (whatever the country's size).
+	const [x0, y0, x1, y1] = topo.bbox ?? [0, 0, 0, 0];
+	const steps = Math.min(1e7, Math.max(1e4, Math.ceil(Math.max(x1 - x0, y1 - y0) / PRECISION_DEG)));
+	const text = JSON.stringify(quantize(topo, steps));
+	return { text, gzipped: new Uint8Array(gzipSync(text, { level: 9 })) };
+}
 
 const pending = new Set<string>();
 

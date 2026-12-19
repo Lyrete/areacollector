@@ -38,7 +38,8 @@ export interface BoundaryStore {
 	getStatus(id: string): Promise<LayerStatus | null>;
 	setStatus(id: string, status: LayerStatus): Promise<void>;
 	/** Stores the layer's data under its content hash and returns its path. */
-	putData(id: string, json: string, hash: string): Promise<string>;
+	/** Stores a layer's encoded data (gzipped TopoJSON); returns its path. */
+	putData(id: string, bytes: Uint8Array, hash: string): Promise<string>;
 	/** The data at a path, or null if it doesn't exist. */
 	readData(path: string): Promise<ReadableStream<Uint8Array> | null>;
 	deleteData(path: string): Promise<void>;
@@ -83,7 +84,11 @@ export function layerIdFromStatusPath(path: string): string | null {
 const sortedIds = (paths: string[]) =>
 	[...new Set(paths.map(layerIdFromStatusPath).filter((id) => id !== null))].sort();
 /** Named by content hash: identical data keeps its path (and its cached responses). */
-const dataPath = (id: string, hash: string) => `boundaries/${id.replace('-', '/')}-${hash}.geojson`;
+const dataPath = (id: string, hash: string) =>
+	`boundaries/${id.replace('-', '/')}-${hash}.topojson.gz`;
+
+/** Whether stored data is gzipped (layers stored before TopoJSON are plain GeoJSON). */
+export const isGzipped = (dataPath: string) => dataPath.endsWith('.gz');
 
 /**
  * Vercel Blob, private store: blobs have no public URL, so the app serves layer data itself
@@ -118,15 +123,16 @@ class BlobStore implements BoundaryStore {
 		});
 	}
 
-	async putData(id: string, json: string, hash: string) {
+	async putData(id: string, bytes: Uint8Array, hash: string) {
 		const { put } = await this.#blob;
 		// The path names the content hash, so a version's cached responses never see other data.
-		const { pathname } = await put(dataPath(id, hash), json, {
+		// Served as it is (with content-encoding: gzip), so Blob must not decode it on the way.
+		const { pathname } = await put(dataPath(id, hash), Buffer.from(bytes), {
 			...this.#auth,
 			access: 'private',
 			addRandomSuffix: false,
 			allowOverwrite: true,
-			contentType: 'application/geo+json'
+			contentType: 'application/gzip'
 		});
 		return pathname;
 	}
@@ -204,9 +210,9 @@ class FsStore implements BoundaryStore {
 		await this.#write(statusPath(id), JSON.stringify(status));
 	}
 
-	async putData(id: string, json: string, hash: string) {
+	async putData(id: string, bytes: Uint8Array, hash: string) {
 		const path = dataPath(id, hash);
-		await this.#write(path, json);
+		await this.#write(path, bytes);
 		return path;
 	}
 
