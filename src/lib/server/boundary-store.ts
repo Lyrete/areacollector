@@ -22,6 +22,10 @@ export type LayerStatus = {
 	startedAt?: string;
 	error?: string;
 	processing: number;
+	/** Where the current data came from (missing: Overpass, from before this was recorded). */
+	source?: 'overpass' | 'geofabrik';
+	/** md5 of the Geofabrik extract the data was built from (see scripts/geofabrik-upload.ts). */
+	sourceMd5?: string;
 };
 
 export interface BoundaryStore {
@@ -44,11 +48,17 @@ const dataPath = (id: string, hash: string) => `boundaries/${id.replace('-', '/'
  */
 class BlobStore implements BoundaryStore {
 	#blob = import('@vercel/blob');
+	/** An explicit read-write token wins over the SDK's own lookup (which prefers VERCEL_OIDC_TOKEN). */
+	#auth: { token?: string };
+
+	constructor(token?: string) {
+		this.#auth = token ? { token } : {};
+	}
 
 	async getStatus(id: string) {
 		const { get } = await this.#blob;
 		// Straight from storage, not the cache: status changes while a refresh runs.
-		const res = await get(statusPath(id), { access: 'private', useCache: false });
+		const res = await get(statusPath(id), { ...this.#auth, access: 'private', useCache: false });
 		if (!res || res.statusCode !== 200) return null;
 		return (await new Response(res.stream).json()) as LayerStatus;
 	}
@@ -56,6 +66,7 @@ class BlobStore implements BoundaryStore {
 	async setStatus(id: string, status: LayerStatus) {
 		const { put } = await this.#blob;
 		await put(statusPath(id), JSON.stringify(status), {
+			...this.#auth,
 			access: 'private',
 			addRandomSuffix: false,
 			allowOverwrite: true,
@@ -68,6 +79,7 @@ class BlobStore implements BoundaryStore {
 		const { put } = await this.#blob;
 		// The path names the content hash, so a version's cached responses never see other data.
 		const { pathname } = await put(dataPath(id, hash), json, {
+			...this.#auth,
 			access: 'private',
 			addRandomSuffix: false,
 			allowOverwrite: true,
@@ -78,13 +90,13 @@ class BlobStore implements BoundaryStore {
 
 	async readData(path: string) {
 		const { get } = await this.#blob;
-		const res = await get(path, { access: 'private' });
+		const res = await get(path, { ...this.#auth, access: 'private' });
 		return res?.statusCode === 200 ? res.stream : null;
 	}
 
 	async deleteData(path: string) {
 		const { del } = await this.#blob;
-		await del(path);
+		await del(path, this.#auth);
 	}
 }
 
@@ -139,12 +151,17 @@ class FsStore implements BoundaryStore {
 
 let cached: { key: string; store: BoundaryStore | null } | undefined;
 
-/** The configured store: Vercel Blob if BLOB_READ_WRITE_TOKEN is set, a folder if BOUNDARY_STORE_DIR is. */
-export function storeFromEnv(): BoundaryStore | null {
-	const key = `${process.env.BLOB_READ_WRITE_TOKEN ? 'blob' : ''}|${process.env.BOUNDARY_STORE_DIR ?? ''}`;
+/**
+ * The configured store: Vercel Blob if BLOB_READ_WRITE_TOKEN is set, a folder if BOUNDARY_STORE_DIR is.
+ * `explicitToken` makes Blob calls use BLOB_READ_WRITE_TOKEN itself: for local scripts, where a pulled
+ * VERCEL_OIDC_TOKEN (short-lived, development-only) would otherwise take precedence and be refused.
+ */
+export function storeFromEnv({ explicitToken = false } = {}): BoundaryStore | null {
+	const token = process.env.BLOB_READ_WRITE_TOKEN;
+	const key = `${token ? 'blob' : ''}|${explicitToken}|${process.env.BOUNDARY_STORE_DIR ?? ''}`;
 	if (cached?.key !== key) {
-		const store = process.env.BLOB_READ_WRITE_TOKEN
-			? new BlobStore()
+		const store = token
+			? new BlobStore(explicitToken ? token : undefined)
 			: process.env.BOUNDARY_STORE_DIR
 				? new FsStore(resolve(process.env.BOUNDARY_STORE_DIR))
 				: null;
@@ -165,6 +182,9 @@ const age = (iso: string | undefined, now: number) => (iso ? now - Date.parse(is
 export function needsRefresh(status: LayerStatus | null, now = Date.now()): boolean {
 	if (!status) return true;
 	if (status.state === 'refreshing') return age(status.startedAt, now) > STUCK_AFTER;
+	// Data from a Geofabrik extract is more reliable than an Overpass query, and is updated by
+	// rerunning the upload script, so it is never replaced automatically.
+	if (status.source === 'geofabrik' && status.dataPath) return false;
 	if (status.state === 'error') return age(status.startedAt, now) > RETRY_ERROR_AFTER;
 	return status.processing !== PROCESSING_VERSION || age(status.refreshedAt, now) > MAX_AGE;
 }

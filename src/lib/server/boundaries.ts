@@ -13,7 +13,7 @@ import { RetryableError, withRetry, type RetryOptions } from './retry';
 
 export type { BoundaryCollection, BoundaryFeature };
 
-export const DEFAULT_OVERPASS_URL = 'https://overpass-api.de/api/interpreter';
+export const DEFAULT_OVERPASS_URL = 'https://overpass.private.coffee/api/interpreter/';
 
 export class BoundaryParamError extends Error {}
 
@@ -167,6 +167,52 @@ type FetchOptions = {
 /** HTTP statuses Overpass uses when it is busy or overloaded. */
 const RETRY_STATUSES = new Set([429, 502, 503, 504]);
 
+const decodeEntities = (s: string) =>
+	s
+		.replace(/&quot;/g, '"')
+		.replace(/&#0?39;|&apos;/g, "'")
+		.replace(/&lt;/g, '<')
+		.replace(/&gt;/g, '>')
+		.replace(/&nbsp;/g, ' ')
+		.replace(/&amp;/g, '&');
+const plainText = (html: string) =>
+	decodeEntities(html.replace(/<[^>]*>/g, ' '))
+		.replace(/\s+/g, ' ')
+		.trim();
+
+/**
+ * The error message in an Overpass HTML/XML response (servers answer errors with markup,
+ * sometimes with status 200), or null if the body isn't markup.
+ */
+export function overpassError(text: string): string | null {
+	const body = text.trimStart();
+	if (!body.startsWith('<')) return null;
+	// Stock Overpass: <p><strong style="color:#FF0000">Error</strong>: runtime error: …</p>
+	const errors = [...body.matchAll(/<strong[^>]*>\s*Error\s*<\/strong>\s*:?([\s\S]*?)<\/p>/gi)].map(
+		(m) => plainText(m[1])
+	);
+	// XML output format: <remark> runtime error: … </remark>
+	const remarks = [...body.matchAll(/<remark>([\s\S]*?)<\/remark>/gi)].map((m) => plainText(m[1]));
+	let message = [...errors, ...remarks].filter(Boolean).join(' ');
+	if (!message) {
+		const title = plainText(body.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] ?? '');
+		const content = plainText(
+			(body.match(/<body[^>]*>([\s\S]*?)(<\/body>|$)/i)?.[1] ?? body).replace(
+				/<(script|style)[^>]*>[\s\S]*?<\/\1>/gi,
+				''
+			)
+		);
+		message = title && !content.startsWith(title) ? `${title}: ${content}` : content || title;
+	}
+	return (message || 'empty error page').slice(0, 300);
+}
+
+/** Errors worth retrying: timeouts, rate limits and server load (not e.g. query syntax errors). */
+export const isTransientOverpassError = (message: string) =>
+	/timed out|timeout|rate_limited|too busy|\bload\b|dispatcher|out of memory|try again|capacity/i.test(
+		message
+	);
+
 /** Queries Overpass for a country's boundaries at one or more admin levels. Returns the raw response. */
 export async function fetchOsm(
 	country: string,
@@ -197,8 +243,8 @@ export async function fetchOsm(
 			}
 
 			if (!res.ok) {
-				const text = (await res.text()).slice(0, 300);
-				const message = `Overpass responded ${res.status}: ${text}`;
+				const text = await res.text();
+				const message = `Overpass responded ${res.status}: ${overpassError(text) ?? text.slice(0, 300)}`;
 				if (!RETRY_STATUSES.has(res.status)) throw new Error(message);
 				const retryAfter = Number(res.headers.get('retry-after'));
 				throw new RetryableError(
@@ -209,7 +255,23 @@ export async function fetchOsm(
 			}
 
 			const text = await readBody(res, onProgress);
-			const osm = JSON.parse(text) as { remark?: string };
+			// Error pages can come with status 200 too.
+			const pageError = overpassError(text);
+			if (pageError) {
+				const message = `Overpass error: ${pageError}`;
+				if (isTransientOverpassError(pageError)) throw new RetryableError(message, res.status);
+				throw new Error(message);
+			}
+			let osm: { remark?: string };
+			try {
+				osm = JSON.parse(text);
+			} catch {
+				// Most likely a cut-off response.
+				throw new RetryableError(
+					`Overpass returned an unreadable response: ${text.slice(0, 200) || '(empty body)'}`,
+					res.status
+				);
+			}
 			// A query that hits its timeout can still return 200, with partial data and a remark.
 			if (osm.remark?.includes('runtime error')) {
 				throw new RetryableError(`Overpass ${osm.remark}`, res.status);
@@ -272,28 +334,53 @@ export function toBoundaryCollection(
 /** Counts of `border_type` / `designation` values, hints for naming the layer. */
 export type TagTally = Record<string, number>;
 
+/** A boundary relation with its assembled geometry, from any source (Overpass, an OSM extract). */
+export type RawBoundary = {
+	relationId: string | number;
+	tags: Record<string, string | undefined>;
+	geometry: Polygon | MultiPolygon;
+};
+
+type BuildOptions = { minArea?: number; onProgress?: (e: BoundaryProgress) => void };
+
 /** Like toBoundaryCollection, plus the OSM tag hints used to name the layer. */
 export function processOsm(
 	osm: unknown,
 	country: string,
 	level: number,
-	{
-		minArea = DEFAULT_MIN_AREA,
-		onProgress
-	}: { minArea?: number; onProgress?: (e: BoundaryProgress) => void } = {}
+	opts: BuildOptions = {}
 ): { collection: BoundaryCollection; tagTally: TagTally } {
-	onProgress?.({ phase: 'convert' });
-	const raw = osmtogeojson(osm) as FeatureCollection;
-	const features: BoundaryFeature[] = [];
-	const tagTally: TagTally = {};
-
-	for (const f of raw.features) {
+	opts.onProgress?.({ phase: 'convert' });
+	const raw: RawBoundary[] = [];
+	for (const f of (osmtogeojson(osm) as FeatureCollection).features) {
 		const g = f.geometry;
 		if (!g || (g.type !== 'Polygon' && g.type !== 'MultiPolygon')) continue;
 		const p = (f.properties ?? {}) as Record<string, unknown>;
-		const tags = (p.tags ?? p) as Record<string, string | undefined>;
 		const osmId = String(f.id ?? p.id ?? '');
 		if (!osmId.startsWith('relation/')) continue;
+		raw.push({
+			relationId: osmId.slice('relation/'.length),
+			tags: (p.tags ?? p) as Record<string, string | undefined>,
+			geometry: g
+		});
+	}
+	return buildBoundaries(raw, country, level, opts);
+}
+
+/**
+ * Turns boundary relations into the app's simplified, normalised boundary GeoJSON (one admin level),
+ * plus the OSM tag hints used to name the layer.
+ */
+export function buildBoundaries(
+	raw: RawBoundary[],
+	country: string,
+	level: number,
+	{ minArea = DEFAULT_MIN_AREA, onProgress }: BuildOptions = {}
+): { collection: BoundaryCollection; tagTally: TagTally } {
+	const features: BoundaryFeature[] = [];
+	const tagTally: TagTally = {};
+
+	for (const { relationId, tags, geometry } of raw) {
 		if (tags.admin_level !== String(level)) continue;
 		const hint = tags.border_type ?? tags.designation;
 		if (hint) tagTally[hint] = (tagTally[hint] ?? 0) + 1;
@@ -301,8 +388,8 @@ export function processOsm(
 		features.push({
 			type: 'Feature',
 			properties: {
-				id: 'r' + osmId.slice('relation/'.length),
-				name: tags.name ?? tags['name:en'] ?? osmId,
+				id: `r${relationId}`,
+				name: tags.name ?? tags['name:en'] ?? `relation/${relationId}`,
 				name_sv: tags['name:sv'],
 				name_en: tags['name:en'],
 				ref: tags.ref,
@@ -310,7 +397,7 @@ export function processOsm(
 				level,
 				country
 			},
-			geometry: g
+			geometry
 		});
 	}
 

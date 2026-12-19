@@ -119,9 +119,10 @@ export function createProgress({
 			const left = eta();
 			if (left) parts.push(`${left} left`);
 		}
+		// Detail before elapsed: a narrow terminal cuts the line's end, and elapsed matters least.
+		if (detail) parts.push(detail);
 		const elapsed = formatDuration(Date.now() - phaseStart);
 		parts.push(resolved === 'bar' ? elapsed : `${elapsed} elapsed`);
-		if (detail) parts.push(detail);
 		return parts;
 	}
 

@@ -1,0 +1,59 @@
+# Rebuilds the boundary layers from Geofabrik extracts and uploads them to Vercel Blob
+# (scripts/geofabrik-upload.ts in docker/geofabrik). Countries whose extract hasn't changed are skipped.
+# Needs the repository secret BLOB_READ_WRITE_TOKEN (from the Blob store in the Vercel dashboard).
+name: Geofabrik
+
+on:
+  schedule:
+    - cron: '17 4 * * 1' # Mondays 04:17 UTC (Geofabrik publishes new extracts daily)
+  workflow_dispatch:
+    inputs:
+      layers:
+        description: 'Layers, e.g. "FI-8 SE-7" (empty: every default layer)'
+        required: false
+        default: ''
+      force:
+        description: 'Rebuild even if the extract has not changed'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: geofabrik
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build --quiet -f docker/geofabrik/Dockerfile -t areacollector-geofabrik .
+
+      - name: Download, process and upload
+        env:
+          BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
+          LAYERS: ${{ inputs.layers }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          if [ -z "$BLOB_READ_WRITE_TOKEN" ]; then
+            echo "::error::Add the repository secret BLOB_READ_WRITE_TOKEN (Settings → Secrets and variables → Actions)."
+            exit 1
+          fi
+          # Layer ids only (word-split below on purpose).
+          if [ -n "$LAYERS" ] && ! printf '%s\n' "$LAYERS" | grep -Eqx ' *[A-Za-z]{2}-[0-9]{1,2}( +[A-Za-z]{2}-[0-9]{1,2})* *'; then
+            echo "::error::layers must look like \"FI-8 SE-7\" (got \"$LAYERS\")"
+            exit 1
+          fi
+          ARGS="$LAYERS --progress=ci --progress-interval=30"
+          if [ "$FORCE" = "true" ]; then ARGS="$ARGS --force"; fi
+          mkdir -p data
+          # shellcheck disable=SC2086
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -v "$PWD/data:/app/data" \
+            -e BLOB_READ_WRITE_TOKEN \
+            areacollector-geofabrik $ARGS

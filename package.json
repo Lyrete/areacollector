@@ -16,6 +16,8 @@
 		"lint": "prettier --check . && eslint .",
 		"format": "prettier --write .",
 		"data:fetch": "tsx scripts/fetch-boundaries.ts",
+		"data:geofabrik": "tsx scripts/geofabrik-upload.ts",
+		"data:geofabrik:docker": "sh scripts/geofabrik.sh",
 		"connector:sync": "tsx scripts/sync-connector.ts",
 		"collect": "tsx scripts/collect.ts",
 		"vercel:cron-secret": "openssl rand -hex 32 | vercel env add CRON_SECRET --environment production --sensitive --force"

@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto';
 import { waitUntil } from '@vercel/functions';
 import { DEFAULT_LAYERS, layerId } from '../config';
 import { fetchBoundaries } from './boundaries';
-import { PROCESSING_VERSION, type BoundaryStore } from './boundary-store';
+import { PROCESSING_VERSION, type BoundaryStore, type LayerStatus } from './boundary-store';
+import type { BoundaryCollection } from '../types';
 
 /**
  * Fetches a default layer from Overpass into the store. Runs in its own function invocation
@@ -12,15 +13,9 @@ import { PROCESSING_VERSION, type BoundaryStore } from './boundary-store';
 export async function refreshLayer(store: BoundaryStore, country: string, level: number) {
 	const id = layerId(country, level);
 	const previous = await store.getStatus(id);
-	const keep = {
-		dataPath: previous?.dataPath,
-		version: previous?.version,
-		features: previous?.features,
-		refreshedAt: previous?.refreshedAt
-	};
 	const startedAt = new Date().toISOString();
 	await store.setStatus(id, {
-		...keep,
+		...keptFields(previous),
 		state: 'refreshing',
 		startedAt,
 		processing: PROCESSING_VERSION
@@ -36,48 +31,88 @@ export async function refreshLayer(store: BoundaryStore, country: string, level:
 				)
 		});
 		if (fc.features.length === 0) throw new Error(`Overpass returned no ${id} boundaries`);
-		const json = JSON.stringify(fc);
-		// The app serves the data from a Vercel Function, whose responses are capped at 4.5 MB.
-		const bytes = Buffer.byteLength(json);
-		if (bytes > MAX_LAYER_BYTES)
-			throw new Error(
-				`${id} is ${(bytes / 1e6).toFixed(1)} MB, too large to serve (limit ${(MAX_LAYER_BYTES / 1e6).toFixed(1)} MB); it needs splitting or compression`
-			);
-		// The version follows the content: an unchanged layer keeps its version, so clients
-		// don't re-match their tracks and cached responses stay valid.
-		const hash = createHash('sha256').update(json).digest('hex').slice(0, 12);
-		const version = `store-${hash}`;
-		const unchanged = version === keep.version && !!keep.dataPath;
-		const dataPath = unchanged ? keep.dataPath! : await store.putData(id, json, hash);
-		const refreshedAt = new Date().toISOString();
-		await store.setStatus(id, {
-			state: 'ready',
-			dataPath,
-			version,
-			features: fc.features.length,
-			refreshedAt,
+		const { unchanged, status } = await storeLayer(store, id, fc, {
+			previous,
 			startedAt,
-			processing: PROCESSING_VERSION
+			source: 'overpass'
 		});
-		if (keep.dataPath && keep.dataPath !== dataPath) {
-			await store
-				.deleteData(keep.dataPath)
-				.catch((e) => console.warn(`[refresh ${id}] could not delete old data:`, e));
-		}
 		console.log(
-			`[refresh ${id}] ${unchanged ? 'unchanged' : 'stored'} ${fc.features.length} features (${version})`
+			`[refresh ${id}] ${unchanged ? 'unchanged' : 'stored'} ${fc.features.length} features (${status.version})`
 		);
 	} catch (e) {
 		const error = e instanceof Error ? e.message : String(e);
 		console.error(`[refresh ${id}] failed:`, error);
 		await store.setStatus(id, {
-			...keep,
+			...keptFields(previous),
 			state: 'error',
 			startedAt,
 			error,
 			processing: PROCESSING_VERSION
 		});
 	}
+}
+
+/** What a refresh keeps from the previous status while it runs, and if it fails. */
+const keptFields = (previous: LayerStatus | null) => ({
+	dataPath: previous?.dataPath,
+	version: previous?.version,
+	features: previous?.features,
+	refreshedAt: previous?.refreshedAt,
+	source: previous?.source,
+	sourceMd5: previous?.sourceMd5
+});
+
+/**
+ * Stores a layer's processed data and marks it ready (used by the Overpass refresh and the
+ * Geofabrik upload script). Throws, storing nothing, if the data is too large to serve.
+ */
+export async function storeLayer(
+	store: BoundaryStore,
+	id: string,
+	fc: BoundaryCollection,
+	{
+		previous,
+		startedAt = new Date().toISOString(),
+		source,
+		sourceMd5
+	}: {
+		previous: LayerStatus | null;
+		startedAt?: string;
+		source: NonNullable<LayerStatus['source']>;
+		sourceMd5?: string;
+	}
+): Promise<{ unchanged: boolean; bytes: number; status: LayerStatus }> {
+	const json = JSON.stringify(fc);
+	// The app serves the data from a Vercel Function, whose responses are capped at 4.5 MB.
+	const bytes = Buffer.byteLength(json);
+	if (bytes > MAX_LAYER_BYTES)
+		throw new Error(
+			`${id} is ${(bytes / 1e6).toFixed(1)} MB, too large to serve (limit ${(MAX_LAYER_BYTES / 1e6).toFixed(1)} MB); it needs splitting or compression`
+		);
+	// The version follows the content: an unchanged layer keeps its version, so clients
+	// don't re-match their tracks and cached responses stay valid.
+	const hash = createHash('sha256').update(json).digest('hex').slice(0, 12);
+	const version = `store-${hash}`;
+	const unchanged = version === previous?.version && !!previous.dataPath;
+	const dataPath = unchanged ? previous.dataPath! : await store.putData(id, json, hash);
+	const status: LayerStatus = {
+		state: 'ready',
+		dataPath,
+		version,
+		features: fc.features.length,
+		refreshedAt: new Date().toISOString(),
+		startedAt,
+		processing: PROCESSING_VERSION,
+		source,
+		sourceMd5
+	};
+	await store.setStatus(id, status);
+	if (previous?.dataPath && previous.dataPath !== dataPath) {
+		await store
+			.deleteData(previous.dataPath)
+			.catch((e) => console.warn(`[store ${id}] could not delete old data:`, e));
+	}
+	return { unchanged, bytes, status };
 }
 
 /** Just under the 4.5 MB Vercel Function response limit. Overridable for testing. */
