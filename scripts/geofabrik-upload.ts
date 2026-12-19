@@ -251,7 +251,7 @@ async function extractFor(country: string): Promise<Extract> {
 	if (!matches.length) throw new Error(`Geofabrik has no extract for ${countryName(country)}`);
 	if (matches.length > 1)
 		throw new Error(
-			`several Geofabrik regions cover ${countryName(country)} (${matches.map((r) => r.id).join(', ')}); pick one in GEOFABRIK_REGIONS in ${import.meta.filename}`
+			`several Geofabrik regions cover ${countryName(country)} (${matches.map((r) => r.id).join(', ')}); pick one in GEOFABRIK_REGIONS in scripts/geofabrik-upload.ts`
 		);
 	// Downloads go through GEOFABRIK_URL (a mock in tests).
 	const { id, urls } = matches[0];
