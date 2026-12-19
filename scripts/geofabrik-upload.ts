@@ -4,11 +4,13 @@
  * Runs locally (the extracts are large), normally in Docker: `pnpm data:geofabrik:docker`.
  *
  *   pnpm data:geofabrik                      every default layer (config.ts DEFAULT_LAYERS)
- *   pnpm data:geofabrik FI-8 SE-7            only these layers
+ *   pnpm data:geofabrik FI-8 SE-7            only these layers (FIN-8 or finland-8 work too)
  *   pnpm data:geofabrik --force              rebuild even if the extract hasn't changed
  *   pnpm data:geofabrik FI-8 --input x.pbf   use a local extract instead of downloading
  *   pnpm data:geofabrik --local              also write data/boundaries/<CC>/<LEVEL>.geojson
  *   pnpm data:geofabrik --jobs 1             downloads at a time (default 2; Geofabrik is a free service)
+ *
+ * Each country's extract is found in Geofabrik's region index (by ISO 3166-1 code).
  *
  * 1. Per country, compare Geofabrik's .md5 with the one the stored layers were built from (skip if
  *    unchanged).
@@ -21,14 +23,15 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream, createWriteStream, existsSync } from 'node:fs';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { basename, dirname, resolve } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import { booleanPointInPolygon, pointOnFeature } from '@turf/turf';
 import type { Feature, MultiPolygon, Polygon } from 'geojson';
 import { DEFAULT_LAYERS, layerId } from '../src/lib/config';
+import { countryName, toAlpha2 } from '../src/lib/countries';
 import { boundaryPath, buildBoundaries, type RawBoundary } from '../src/lib/server/boundaries';
 import { storeLayer } from '../src/lib/server/boundary-refresh';
 import {
@@ -39,24 +42,18 @@ import {
 import { DATA_DIR } from '../src/lib/server/paths';
 import { createProgress, formatBytes, parseProgressArgs } from './lib/progress';
 
-/** Geofabrik region per country code (paths under download.geofabrik.de). Add countries as needed. */
-const GEOFABRIK_REGIONS: Record<string, string> = {
-	FI: 'europe/finland',
-	NO: 'europe/norway',
-	SE: 'europe/sweden',
-	DK: 'europe/denmark',
-	EE: 'europe/estonia',
-	DE: 'europe/germany',
-	FR: 'europe/france',
-	NL: 'europe/netherlands',
-	IE: 'europe/ireland-and-northern-ireland'
-};
+/**
+ * Geofabrik region id (as in its index, e.g. 'polynesie-francaise') per country code, for countries
+ * the index can't settle on its own: several regions list the code, or a smaller sub-region is wanted.
+ */
+const GEOFABRIK_REGIONS: Record<string, string> = {};
 
-const GEOFABRIK_URL = (process.env.GEOFABRIK_URL || 'https://download.geofabrik.de').replace(
-	/\/$/,
-	''
-);
+const GEOFABRIK = 'https://download.geofabrik.de';
+/** Base URL of the downloads (the index's URLs are rewritten onto it; for testing with a mock). */
+const GEOFABRIK_URL = (process.env.GEOFABRIK_URL || GEOFABRIK).replace(/\/$/, '');
 const CACHE_DIR = resolve(DATA_DIR, 'geofabrik');
+const INDEX_FILE = resolve(CACHE_DIR, 'index-v1-nogeom.json');
+const INDEX_MAX_AGE = 24 * 60 * 60 * 1000;
 const run = promisify(execFile);
 
 const { mode, intervalSec, rest } = parseProgressArgs(process.argv.slice(2));
@@ -87,13 +84,24 @@ function fail(msg: string): never {
 type Target = { country: string; level: number };
 
 function parseTargets(): Map<string, number[]> {
+	const unknown: string[] = [];
 	const targets: Target[] = ids.length
-		? ids.map((id) => {
-				const m = /^([A-Za-z]{2})-(\d{1,2})$/.exec(id);
-				if (!m) fail(`Expected layers like FI-8, got "${id}"`);
-				return { country: m[1].toUpperCase(), level: Number(m[2]) };
+		? ids.flatMap((id) => {
+				// Country (code or name, which may contain hyphens), then the level after the last hyphen.
+				const m = /^(.+)-(\d{1,2})$/.exec(id);
+				if (!m) fail(`Expected layers like FI-8, FIN-8 or finland-8, got "${id}"`);
+				const country = toAlpha2(m[1]);
+				if (!country) {
+					unknown.push(id);
+					return [];
+				}
+				return [{ country, level: Number(m[2]) }];
 			})
 		: DEFAULT_LAYERS;
+	if (unknown.length)
+		fail(
+			`Not an ISO 3166 country code or English country name: ${unknown.map((u) => `"${u}"`).join(', ')}`
+		);
 	const byCountry = new Map<string, number[]>();
 	for (const t of targets) byCountry.set(t.country, [...(byCountry.get(t.country) ?? []), t.level]);
 	if (input && byCountry.size > 1) fail('--input takes one country’s layers only');
@@ -112,9 +120,57 @@ const md5Of = async (file: string) => {
 	return hash.digest('hex');
 };
 
-const extractName = (region: string) => region.split('/').pop()!;
-const extractUrl = (region: string) => `${GEOFABRIK_URL}/${region}-latest.osm.pbf`;
-const extractFile = (region: string) => resolve(CACHE_DIR, `${extractName(region)}-latest.osm.pbf`);
+type IndexRegion = {
+	id: string;
+	name: string;
+	parent?: string;
+	'iso3166-1:alpha2'?: string[];
+	urls: { pbf?: string };
+};
+
+/** Geofabrik's region index (cached for a day). */
+async function loadIndex(): Promise<IndexRegion[]> {
+	const age = await stat(INDEX_FILE).then(
+		(s) => Date.now() - s.mtimeMs,
+		() => Infinity
+	);
+	let text: string;
+	if (age < INDEX_MAX_AGE) text = await readFile(INDEX_FILE, 'utf8');
+	else {
+		text = await step('Geofabrik index', fetchText(`${GEOFABRIK_URL}/index-v1-nogeom.json`));
+		await mkdir(CACHE_DIR, { recursive: true });
+		await writeFile(INDEX_FILE + '.tmp', text);
+		await rename(INDEX_FILE + '.tmp', INDEX_FILE);
+	}
+	const json = JSON.parse(text) as { features: { properties: IndexRegion }[] };
+	return json.features.map((f) => f.properties);
+}
+
+let index: Promise<IndexRegion[]> | undefined;
+
+/** The URL of the country's .osm.pbf extract, from Geofabrik's index (or GEOFABRIK_REGIONS). */
+async function extractFor(country: string): Promise<string> {
+	const regions = await (index ??= loadIndex());
+	const override = GEOFABRIK_REGIONS[country];
+	const matches = override
+		? regions.filter((r) => r.id === override)
+		: regions.filter((r) => r.urls.pbf && r['iso3166-1:alpha2']?.includes(country));
+	if (override && !matches.length)
+		throw new Error(`GEOFABRIK_REGIONS names "${override}", which isn't in Geofabrik's index`);
+	if (!matches.length) throw new Error(`Geofabrik has no extract for ${countryName(country)}`);
+	if (matches.length > 1)
+		throw new Error(
+			`several Geofabrik regions cover ${countryName(country)} (${matches.map((r) => r.id).join(', ')}); pick one in GEOFABRIK_REGIONS in ${import.meta.filename}`
+		);
+	// Downloads go through GEOFABRIK_URL (a mock in tests).
+	return matches[0].urls.pbf!.replace(GEOFABRIK, GEOFABRIK_URL);
+}
+
+/** "finland" for …/finland-latest.osm.pbf. */
+const extractName = (url: string) =>
+	basename(new URL(url).pathname).replace(/-latest\.osm\.pbf$/, '');
+const extractUrl = (url: string) => url;
+const extractFile = (url: string) => resolve(CACHE_DIR, basename(new URL(url).pathname));
 
 /** Whether the cached extract is the one with this md5. */
 const isCached = async (region: string, md5: string) =>
@@ -299,6 +355,7 @@ function inCountry(country: string, features: ExportedFeature[]) {
 type Plan = {
 	country: string;
 	levels: number[];
+	/** URL of the extract ('' with --input). */
 	region: string;
 	md5: string;
 	previous: Map<number, LayerStatus | null>;
@@ -307,19 +364,15 @@ type Plan = {
 /** Reads the extract's md5 and the stored layers; null if they're already built from it. */
 async function check(country: string, levels: number[]): Promise<Plan | null> {
 	const store = storeFromEnv({ explicitToken: true })!;
-	const region = GEOFABRIK_REGIONS[country];
-	if (!region && !input)
-		throw new Error(
-			`No Geofabrik region for ${country}: add it to GEOFABRIK_REGIONS in ${import.meta.filename}`
-		);
-
 	progress.phase(`Checking ${country} for updates`);
+	const region = input ? '' : await extractFor(country);
 	const md5 = input
 		? await md5Of(input)
-		: (await fetchText(`${GEOFABRIK_URL}/${region}-latest.osm.pbf.md5`)).trim().split(/\s+/)[0];
+		: (await step('Geofabrik', fetchText(`${region}.md5`))).trim().split(/\s+/)[0];
 	const previous = new Map(
-		await Promise.all(
-			levels.map(async (l) => [l, await store.getStatus(layerId(country, l))] as const)
+		await step(
+			'Blob store',
+			Promise.all(levels.map(async (l) => [l, await store.getStatus(layerId(country, l))] as const))
 		)
 	);
 	const current = [...previous.values()].every(
@@ -396,13 +449,30 @@ if (!storeFromEnv({ explicitToken: true }))
 		'No boundary store configured. Set BLOB_READ_WRITE_TOKEN (copy it from the Blob store in the Vercel dashboard into .env.local; it is a sensitive variable, so `vercel env pull` cannot fetch it), or BOUNDARY_STORE_DIR for a local folder.'
 	);
 
+/** Says which service a failure came from ("Blob store: fetch failed (…)"). */
+async function step<T>(what: string, work: Promise<T>): Promise<T> {
+	try {
+		return await work;
+	} catch (e) {
+		throw new Error(`${what}: ${describe(e)}`, { cause: e });
+	}
+}
+
+/** An error's message and code, plus its inner errors (one per address of a failed connection). */
+function reason(e: unknown): string {
+	if (!(e instanceof Error)) return String(e);
+	const code = (e as { code?: string }).code;
+	const inner = e instanceof AggregateError ? e.errors.map(reason).join('; ') : '';
+	return [e.message, code && !e.message.includes(code) ? code : '', inner]
+		.filter(Boolean)
+		.join(' ');
+}
+
 function describe(e: unknown) {
 	// Node's fetch reports network problems as "fetch failed", with the reason in `cause`.
-	const cause =
-		e instanceof Error && e.cause
-			? ` (${e.cause instanceof Error ? e.cause.message : String(e.cause)})`
-			: '';
-	const msg = `${e instanceof Error ? e.message : e}${cause}`;
+	const cause = e instanceof Error && e.cause ? reason(e.cause) : '';
+	const own = e instanceof Error ? e.message : String(e);
+	const msg = cause && !own.includes(cause) ? `${own} (${cause})` : own;
 	const hint = /\b403\b|access denied/i.test(msg)
 		? '\n  Blob refused the token: check BLOB_READ_WRITE_TOKEN in .env.local (if it was rotated, copy it again from Vercel → Storage → the Blob store → .env.local tab).'
 		: '';
@@ -427,13 +497,15 @@ for (const [country, levels] of parseTargets()) {
 }
 
 // 2. Download them (a few at a time), unless cached or given with --input.
-const toDownload: Plan[] = [];
+// Countries sharing an extract (IL and PS: israel-and-palestine) download it once.
+const toDownload = new Map<string, Plan>();
 for (const plan of input ? [] : plans) {
+	if (toDownload.has(plan.region)) continue;
 	if (await isCached(plan.region, plan.md5))
 		progress.log(`${plan.country}: using the cached extract (${extractFile(plan.region)})`);
-	else toDownload.push(plan);
+	else toDownload.set(plan.region, plan);
 }
-const downloadErrors = await downloadAll(toDownload);
+const downloadErrors = await downloadAll([...toDownload.values()]);
 if (downloadErrors.size) process.exitCode = 1;
 
 // 3. Build and store each country's layers.

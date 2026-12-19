@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       layers:
-        description: 'Layers, e.g. "FI-8 SE-7" (empty: every default layer)'
+        description: 'Layers, e.g. "FI-8 SWE-7 iceland-6" (empty: every default layer)'
         required: false
         default: ''
       force:
@@ -43,8 +43,8 @@ jobs:
             echo "::error::Add the repository secret BLOB_READ_WRITE_TOKEN (Settings → Secrets and variables → Actions)."
             exit 1
           fi
-          # Layer ids only (word-split below on purpose).
-          if [ -n "$LAYERS" ] && ! printf '%s\n' "$LAYERS" | grep -Eqx ' *[A-Za-z]{2}-[0-9]{1,2}( +[A-Za-z]{2}-[0-9]{1,2})* *'; then
+          # Letters, hyphens and digits only (word-split below on purpose); the script checks the countries.
+          if [ -n "$LAYERS" ] && ! printf '%s\n' "$LAYERS" | grep -Eqx ' *[A-Za-z][A-Za-z-]*-[0-9]{1,2}( +[A-Za-z][A-Za-z-]*-[0-9]{1,2})* *'; then
             echo "::error::layers must look like \"FI-8 SE-7\" (got \"$LAYERS\")"
             exit 1
           fi
