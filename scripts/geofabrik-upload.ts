@@ -13,6 +13,7 @@
  *   pnpm data:geofabrik FI-8 --input x.pbf   use a local extract instead of downloading
  *   pnpm data:geofabrik --local              also write data/boundaries/<CC>/<LEVEL>.geojson
  *   pnpm data:geofabrik --jobs 1             downloads at a time (default 2; Geofabrik is a free service)
+ *   pnpm data:geofabrik --prune-cache        delete downloaded region extracts once their boundaries are kept
  *   pnpm data:geofabrik --delete FI-10       move layers to a backup (deleted/…) the app doesn't see
  *   pnpm data:geofabrik --delete --hard FI-10   delete layers and their backups for good (--yes: no question)
  *
@@ -24,6 +25,8 @@
  * 2. Rebuild from those boundary objects with the diffs applied, if that leaves no boundary
  *    missing a way or node (a change may use objects only the full extract has). Otherwise, and
  *    for first builds, download the extracts into data/geofabrik/, a few at a time.
+ *    Countries Geofabrik splits into sub-regions download those instead, and only the regions
+ *    around a change when the stored boundaries lack objects it uses (see geofabrik/split.ts).
  * 3. Per country, keep only boundary relations with osmium, assemble them, and process them exactly
  *    like Overpass data.
  *

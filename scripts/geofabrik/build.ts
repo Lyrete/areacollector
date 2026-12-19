@@ -11,13 +11,19 @@ import { flags, input, progress, step, openStore } from './context';
 import { extractBoundaries, inCountry } from './extract';
 import { sequenceOf } from './osmium';
 import { extractFile } from './regions';
+import { assembleRegions } from './split';
 import type { Plan } from './updates';
 import { removeBackup } from './backups';
 
 export async function build({ country, levels, source, previous, backups }: Plan) {
 	const store = openStore();
-	const pbf = source.kind === 'patch' ? source.pbf : (input ?? extractFile(source.region));
-	const sourceSequence = source.kind === 'patch' ? source.sequence : await sequenceOf(pbf);
+	const pbf =
+		source.kind === 'patch'
+			? source.pbf
+			: source.kind === 'regions'
+				? await assembleRegions(country, source.items, source.sequence, source.timestamp)
+				: (input ?? extractFile(source.region));
+	const sourceSequence = source.kind === 'extract' ? await sequenceOf(pbf) : source.sequence;
 	const extracted = await extractBoundaries(country, pbf, levels, sourceSequence);
 	const features = inCountry(country, extracted.features);
 	const raw: RawBoundary[] = features.map((f) => ({

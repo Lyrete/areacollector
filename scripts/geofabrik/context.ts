@@ -36,6 +36,7 @@ for (let i = 0; i < rest.length; i++) {
 			'--local',
 			'--check',
 			'--reprocess',
+			'--prune-cache',
 			'--delete',
 			'--hard',
 			'--yes'

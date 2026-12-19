@@ -8,14 +8,16 @@ import {
 	PROCESSING_VERSION,
 	type LayerStatus
 } from '../../src/lib/server/boundary-store';
-import { CACHE_DIR, flags, input, MAX_DIFFS, progress, step, openStore } from './context';
+import { CACHE_DIR, describe, flags, input, MAX_DIFFS, progress, step, openStore } from './context';
 import { fetchText, geofabrik } from './http';
-import { type Extract, extractFor, md5Of } from './regions';
+import { type Extract, extractFor, md5Of, readState } from './regions';
+import { locateRegions, regionItems, type RegionItem, repairFromRegions } from './split';
 import { readBackup, unusable } from './backups';
 import {
 	atLevels,
 	BORDER_LEVEL,
 	missingGeometry,
+	missingRefs,
 	oplTags,
 	run,
 	SEQUENCE_HEADER,
@@ -32,7 +34,9 @@ export type Plan = {
 				region: string;
 				md5: string;
 		  } /** The stored boundaries with the daily diffs applied. */
-		| { kind: 'patch'; pbf: string; sequence: number };
+		| { kind: 'patch'; pbf: string; sequence: number }
+		/** The country's sub-regions (see split.ts), as of the diffs' `sequence` and `timestamp`. */
+		| { kind: 'regions'; items: RegionItem[]; sequence?: number; timestamp?: string };
 	previous: Map<number, LayerStatus | null>;
 	/** Backups of soft-deleted levels, removed once the level is stored again. */
 	backups: Map<number, LayerStatus>;
@@ -97,7 +101,11 @@ export async function patchBasis(
 	basis: string,
 	levels: number[],
 	current: number
-): Promise<{ pbf: string; from: number } | { fallback: string }> {
+): Promise<
+	| { pbf: string; from: number; added?: { regions: string[]; objects: number } }
+	| { from: number; needsRegions: string[] }
+	| { fallback: string }
+> {
 	const from = await sequenceOf(basis);
 	if (from === undefined) return { fallback: 'the stored boundaries have no sequence number' };
 	if (current - from > MAX_DIFFS)
@@ -131,10 +139,46 @@ export async function patchBasis(
 	const ways = gaps.filter((id) => id[0] === 'w').length;
 	const nodes = gaps.length - ways;
 	const n = (count: number, what: string) => `${count} ${what}${count === 1 ? '' : 's'}`;
-	return {
-		fallback: `the changes use ${[ways && n(ways, 'way'), nodes && n(nodes, 'node')].filter(Boolean).join(' and ')} the stored boundaries don't hold`
-	};
+	const lacking = `the changes use ${[ways && n(ways, 'way'), nodes && n(nodes, 'node')].filter(Boolean).join(' and ')} the stored boundaries don't hold`;
+	if (!extract.regions.length) return { fallback: lacking };
+
+	// A split country: take the missing objects from the regions around the boundaries using them.
+	const afterLevels = resolve(work, 'after.osm.pbf');
+	const by = (await missingRefs(afterLevels)).filter((r) => gaps.includes(r.missing));
+	const regions = await locateRegions(
+		extract,
+		afterLevels,
+		by.map((r) => r.by)
+	);
+	if (!regions.length) return { fallback: `${lacking}, and they couldn't be placed in a region` };
+	const names = regions.map((r) => r.id);
+	// A check only says which; the build's own check downloads them.
+	if (flags.has('--check')) return { from, needsRegions: names };
+	const repaired = resolve(work, 'repaired.osm.pbf');
+	try {
+		const objects = await repairFromRegions(country, regions, patched, gaps, repaired, current);
+		const left = await missingGeometry(
+			await atLevels(repaired, resolve(work, 'repaired-levels.osm.pbf'), levels)
+		);
+		if (![...left].some((id) => !before.has(id)))
+			return { pbf: repaired, from, added: { regions: names, objects } };
+		return { fallback: `${lacking}, and not all of them are in ${names.join(', ')}` };
+	} catch (e) {
+		return {
+			fallback: `${lacking}, and taking them from ${names.join(', ')} failed: ${describe(e)}`
+		};
+	}
 }
+
+/** How a patch was made, for the decision's reason. */
+const patchedWith = (
+	patch: { from: number; added?: { regions: string[]; objects: number } },
+	current: number
+) =>
+	`patching the stored boundaries with ${diffRange(patch.from, current)}` +
+	(patch.added
+		? `, plus ${patch.added.objects} object${patch.added.objects === 1 ? '' : 's'} from ${patch.added.regions.join(', ')}`
+		: '');
 
 /**
  * What the diffs change among our boundaries: relations tagged boundary=administrative at the
@@ -226,7 +270,15 @@ export async function decide(country: string, levels: number[]): Promise<Decisio
 			? await md5Of(input)
 			: (await step('Geofabrik', fetchText(`${extract!.pbf}.md5`))).trim().split(/\s+/)[0];
 	const rebuild = async (reason: string): Promise<Decision> => {
-		const source = { kind: 'extract' as const, region: extract?.pbf ?? '', md5: await md5() };
+		// A split country: its sub-regions, as of the country's latest diff.
+		const source: Plan['source'] = extract?.regions.length
+			? {
+					kind: 'regions',
+					items: await regionItems(extract.regions),
+					...(extract.updates ? await readState(extract) : {})
+				}
+			: { kind: 'extract', region: extract?.pbf ?? '', md5: await md5() };
+		if (source.kind === 'regions') reason += ` (${source.items.length} regions)`;
 		progress.end(`rebuild: ${reason}`);
 		const plan = { country, levels, source, previous, backups };
 		return { country, levels, rebuild: true, reason, plan };
@@ -244,6 +296,14 @@ export async function decide(country: string, levels: number[]): Promise<Decisio
 		return { country, levels, rebuild: false, reason, restore };
 	};
 
+	/** A rebuild only reported (--check): the build's own check makes the plan. */
+	const planless = (reason: string): Decision => {
+		progress.end(`rebuild: ${reason}`);
+		return { country, levels, rebuild: true, reason };
+	};
+	const needing = (regions: string[]) =>
+		`, plus the objects they lack from ${regions.join(', ')} (downloaded by the build)`;
+
 	/**
 	 * A rebuild from the stored boundaries (with the daily diffs since applied), if they can be
 	 * brought up to date; otherwise from the extract, saying why.
@@ -258,17 +318,16 @@ export async function decide(country: string, levels: number[]): Promise<Decisio
 		const from = await sequenceOf(basis);
 		if (from === undefined) return full('the stored boundaries have no sequence number');
 		if (!extract!.updates) return full('Geofabrik has no daily diffs for this region');
-		const state = await step('Geofabrik', fetchText(`${extract!.updates}/state.txt`));
-		const current = Number(/^sequenceNumber=(\d+)/m.exec(state)?.[1]);
-		if (!Number.isFinite(current)) throw new Error(`Unreadable state.txt for ${extract!.id}`);
+		const { sequence: current } = await readState(extract!);
 		let source = { kind: 'patch' as const, pbf: basis, sequence: from };
 		let reason = `${why}: from the stored boundaries (current at ${from})`;
 		if (current > from) {
 			progress.phase(`Checking ${country}: applying the diffs to the stored boundaries`);
 			const patch = await patchBasis(country, extract!, basis, levels, current);
 			if ('fallback' in patch) return full(patch.fallback);
+			reason = `${why}: from the stored boundaries, ${patchedWith(patch, current)}`;
+			if ('needsRegions' in patch) return planless(`${reason}${needing(patch.needsRegions)}`);
 			source = { kind: 'patch', pbf: patch.pbf, sequence: current };
-			reason = `${why}: from the stored boundaries, patched with ${diffRange(from, current)}`;
 		}
 		progress.end(`rebuild: ${reason}`);
 		const plan = { country, levels, source, previous, backups };
@@ -295,9 +354,7 @@ export async function decide(country: string, levels: number[]): Promise<Decisio
 	if (!Number.isFinite(since)) return rebuild('the last build predates update checks');
 	if (!extract!.updates) return rebuild('Geofabrik has no daily diffs for this region');
 
-	const state = await step('Geofabrik', fetchText(`${extract!.updates}/state.txt`));
-	const current = Number(/^sequenceNumber=(\d+)/m.exec(state)?.[1]);
-	if (!Number.isFinite(current)) throw new Error(`Unreadable state.txt for ${extract!.id}`);
+	const { sequence: current } = await readState(extract!);
 	if (current <= since) return unchanged(`no new diffs since ${since}`);
 	if (current - since > MAX_DIFFS)
 		return rebuild(`${current - since} days of diffs to check; rebuilding instead`);
@@ -325,7 +382,8 @@ export async function decide(country: string, levels: number[]): Promise<Decisio
 		progress.phase(`Checking ${country}: applying the diffs to the stored boundaries`);
 		const patch = await patchBasis(country, extract!, basis, levels, current);
 		if ('fallback' in patch) return rebuild(`${why} (full download: ${patch.fallback})`);
-		const reason = `${why} (patching the stored boundaries with ${diffRange(patch.from, current)})`;
+		const reason = `${why} (${patchedWith(patch, current)})`;
+		if ('needsRegions' in patch) return planless(`${reason}${needing(patch.needsRegions)}`);
 		progress.end(`rebuild: ${reason}`);
 		const source = { kind: 'patch' as const, pbf: patch.pbf, sequence: current };
 		const plan = { country, levels, source, previous, backups };

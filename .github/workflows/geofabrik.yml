@@ -95,4 +95,4 @@ jobs:
             --user "$(id -u):$(id -g)" \
             -v "$PWD/data:/app/data" \
             -e BLOB_READ_WRITE_TOKEN \
-            areacollector-geofabrik $LAYERS $FORCE --progress=ci --progress-interval=30
+            areacollector-geofabrik $LAYERS $FORCE --prune-cache --progress=ci --progress-interval=30

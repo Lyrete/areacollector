@@ -30,10 +30,22 @@ export type IndexRegion = {
 	name: string;
 	parent?: string;
 	'iso3166-1:alpha2'?: string[];
-	urls: { pbf?: string; updates?: string };
+	urls: { pbf?: string; updates?: string; poly?: string };
 };
 
-export type Extract = { pbf: string; updates?: string; id: string };
+/** A sub-region of a country's extract (Germany's states, Spain's communities…). */
+export type SubRegion = { id: string; pbf: string; poly?: string };
+
+export type Extract = {
+	pbf: string;
+	updates?: string;
+	id: string;
+	/**
+	 * The sub-regions Geofabrik splits the country into (direct children in its index; none for
+	 * most small countries). They cover the country, so downloads go region by region.
+	 */
+	regions: SubRegion[];
+};
 
 /** Geofabrik's region index (cached for a day). */
 export async function loadIndex(): Promise<IndexRegion[]> {
@@ -71,11 +83,25 @@ export async function extractFor(country: string): Promise<Extract> {
 		);
 	// Downloads go through GEOFABRIK_URL (a mock in tests).
 	const { id, urls } = matches[0];
+	const local = (url: string) => url.replace(GEOFABRIK, GEOFABRIK_URL);
 	return {
 		id,
-		pbf: urls.pbf!.replace(GEOFABRIK, GEOFABRIK_URL),
-		updates: urls.updates?.replace(GEOFABRIK, GEOFABRIK_URL)
+		pbf: local(urls.pbf!),
+		updates: urls.updates && local(urls.updates),
+		regions: regions
+			.filter((r) => r.parent === id && r.urls.pbf)
+			.map((r) => ({ id: r.id, pbf: local(r.urls.pbf!), poly: r.urls.poly && local(r.urls.poly) }))
 	};
+}
+
+/** The latest daily diff of the extract: its sequence number and time (from updates/state.txt). */
+export async function readState(extract: Extract) {
+	const state = await step('Geofabrik', fetchText(`${extract.updates}/state.txt`));
+	const sequence = Number(/^sequenceNumber=(\d+)/m.exec(state)?.[1]);
+	if (!Number.isFinite(sequence)) throw new Error(`Unreadable state.txt for ${extract.id}`);
+	// "timestamp=2026-12-18T21\:21\:19Z" (colons escaped, as in Java properties files).
+	const timestamp = /^timestamp=(.+)$/m.exec(state)?.[1].replace(/\\/g, '').trim();
+	return { sequence, timestamp };
 }
 
 /** "finland" for …/finland-latest.osm.pbf. */
@@ -142,7 +168,11 @@ export async function sizeOf(region: string) {
  * Downloads the extracts at most `jobs` at a time, with one combined progress line.
  * Returns the error per region that failed.
  */
-export async function downloadAll(items: { region: string; md5: string }[]) {
+export async function downloadAll(
+	items: { region: string; md5: string }[],
+	/** Runs after each successful download (a failure counts as the download's). */
+	after?: (item: { region: string; md5: string }) => Promise<void>
+) {
 	const errors = new Map<string, unknown>();
 	if (!items.length) return errors;
 	const sizes = await Promise.all(items.map((i) => sizeOf(i.region)));
@@ -176,6 +206,7 @@ export async function downloadAll(items: { region: string; md5: string }[]) {
 						done += n;
 						report();
 					});
+					await after?.(item);
 					progress.log(
 						`✓ ${name} · ${formatBytes(got)} · ${formatDuration(Date.now() - itemStarted)}`
 					);

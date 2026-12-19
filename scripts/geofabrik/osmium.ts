@@ -9,6 +9,25 @@ export const BORDER_LEVEL = 2; // the country's border, used to keep boundaries 
 /** The country's regions: its area when the border relation is cut off (see inCountry). */
 export const REGION_LEVELS = [3, 4];
 export const SEQUENCE_HEADER = 'osmosis_replication_sequence_number';
+export const TIMESTAMP_HEADER = 'osmosis_replication_timestamp';
+
+/** The replication timestamp in an extract's header ("2026-12-18T21:21:19Z"; undefined if none). */
+export async function timestampOf(pbf: string) {
+	const { stdout } = await run('osmium', [
+		'fileinfo',
+		'-g',
+		`header.option.${TIMESTAMP_HEADER}`,
+		pbf
+	]).catch(() => ({ stdout: '' }));
+	return stdout.trim() || undefined;
+}
+
+/** Runs osmium getid, which exits with 1 when some ids aren't in the file (a normal outcome). */
+export async function getid(args: string[]) {
+	await run('osmium', ['getid', ...args]).catch((e: { code?: number }) => {
+		if (e.code !== 1) throw e;
+	});
+}
 
 /** The relations at our levels (and the border) with their ways and nodes, as `out`. */
 export async function atLevels(pbf: string, out: string, levels: number[]) {

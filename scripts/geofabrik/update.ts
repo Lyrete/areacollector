@@ -8,7 +8,8 @@ import { restoreBackup } from './backups';
 import { build } from './build';
 import { downloadAll, extractFile, isCached } from './regions';
 import { parseTargets } from './targets';
-import { type Decision, decide } from './updates';
+import { type Decision, decide, type Plan } from './updates';
+import { filterRegion, regionReady } from './split';
 
 export async function runUpdate() {
 	// 1. Which countries need a rebuild. A failed check counts as one (the rebuild reports the problem).
@@ -63,15 +64,34 @@ export async function runUpdate() {
 	// 2. Download them (a few at a time), unless cached or given with --input.
 	// Countries sharing an extract (IL and PS: israel-and-palestine) download it once.
 	// Patched countries need nothing more.
+	// Split countries download their regions, each cut down to its boundaries once it's in.
 	const toDownload = new Map<string, { region: string; md5: string }>();
+	const regionFiles = new Set<string>();
 	for (const { country, source } of input ? [] : plans) {
+		if (source.kind === 'regions') {
+			let cached = 0;
+			for (const item of source.items) {
+				regionFiles.add(item.region);
+				if (await regionReady(item)) cached++;
+				else toDownload.set(item.region, item);
+			}
+			if (cached)
+				progress.log(`${country}: ${cached} of ${source.items.length} regions already cached`);
+			continue;
+		}
 		if (source.kind !== 'extract' || toDownload.has(source.region)) continue;
 		if (await isCached(source.region, source.md5))
 			progress.log(`${country}: using the cached extract (${extractFile(source.region)})`);
 		else toDownload.set(source.region, source);
 	}
-	const downloadErrors = await downloadAll([...toDownload.values()]);
+	const downloadErrors = await downloadAll([...toDownload.values()], async (item) => {
+		if (regionFiles.has(item.region)) await filterRegion(item);
+	});
 	if (downloadErrors.size) process.exitCode = 1;
+	const failedDownload = (source: Plan['source']) =>
+		source.kind === 'extract'
+			? downloadErrors.has(source.region)
+			: source.kind === 'regions' && source.items.some((i) => downloadErrors.has(i.region));
 
 	// 3. Build and store each country's layers, and put back soft-deleted layers that are current.
 	let built = 0;
@@ -93,7 +113,7 @@ export async function runUpdate() {
 		}
 	}
 	for (const plan of plans) {
-		if (plan.source.kind === 'extract' && downloadErrors.has(plan.source.region)) continue;
+		if (failedDownload(plan.source)) continue;
 		try {
 			await build(plan);
 			built++;
