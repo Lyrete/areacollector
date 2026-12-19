@@ -1,7 +1,7 @@
 # Rebuilds the boundary layers from Geofabrik extracts and uploads them to Vercel Blob
 # (scripts/geofabrik-upload.ts in docker/geofabrik). Countries whose extract hasn't changed are skipped.
 # Needs the repository secret BLOB_READ_WRITE_TOKEN (from the Blob store in the Vercel dashboard).
-name: Geofabrik
+name: Pull OSM data from Geofabrik and process
 
 on:
   schedule:
@@ -28,7 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Build image
         run: docker build --quiet -f docker/geofabrik/Dockerfile -t areacollector-geofabrik .
