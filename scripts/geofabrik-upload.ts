@@ -429,10 +429,23 @@ async function extractBoundaries(country: string, pbf: string, sequence?: number
 	const { stdout } = await run('osmium', ['cat', filtered, '-t', 'relation', '-f', 'opl'], {
 		maxBuffer: 256 * 1024 * 1024
 	});
+	// Relations cut off at the extract's edge (usually a neighbour's, with only some of its ways in
+	// the extract): a member way is missing, or misses nodes. check-refs names each missing object
+	// once (with the first relation using it), so match the relations' members against them.
+	const incomplete = new Set(
+		(await missingRefs(filtered)).flatMap(({ missing, by }) =>
+			missing[0] === 'w' ? [missing] : by[0] === 'w' ? [by] : []
+		)
+	);
 	const relations = stdout
 		.split('\n')
 		.filter((line) => line.startsWith('r'))
-		.map((line) => ({ id: line.slice(1, line.indexOf(' ')), tags: oplTags(line) }));
+		.map((line) => {
+			const id = line.slice(1, line.indexOf(' '));
+			const ways = / M(\S*)/.exec(line)?.[1].match(/w\d+(?=@)/g) ?? [];
+			const cutOff = ways.some((w) => incomplete.has(w));
+			return { id, tags: oplTags(line), cutOff };
+		});
 	progress.end(`${features.length} of ${relations.length} boundary relations assembled`);
 	return { features, relations, filtered };
 }
@@ -539,6 +552,15 @@ async function atLevels(pbf: string, out: string, levels: number[]) {
  * ways (the geometry). Label and admin-centre nodes, and subarea relations, don't matter.
  */
 async function missingGeometry(pbf: string) {
+	return new Set(
+		(await missingRefs(pbf))
+			.filter(({ missing, by }) => missing[0] === 'w' || by[0] === 'w')
+			.map(({ missing }) => missing)
+	);
+}
+
+/** Every reference the file can't resolve, as { missing: 'w11', by: 'r100' }. */
+async function missingRefs(pbf: string) {
 	// check-refs exits with 1 when something is missing, and lists it as "w11 in r100".
 	const { stdout } = await run('osmium', ['check-refs', '-r', '--show-ids', pbf], {
 		maxBuffer: 256 * 1024 * 1024
@@ -546,13 +568,11 @@ async function missingGeometry(pbf: string) {
 		if (e.code !== 1 || e.stdout === undefined) throw e;
 		return { stdout: e.stdout };
 	});
-	return new Set(
-		stdout
-			.split('\n')
-			.map((line) => /^([nw]\d+) in ([wr])\d+$/.exec(line.trim()))
-			.filter((m) => m && (m[1][0] === 'w' || m[2] === 'w'))
-			.map((m) => m![1])
-	);
+	return stdout
+		.split('\n')
+		.map((line) => /^([nwr]\d+) in ([wr]\d+)$/.exec(line.trim()))
+		.filter((m) => m !== null)
+		.map(([, missing, by]) => ({ missing, by }));
 }
 
 /**
@@ -777,18 +797,27 @@ async function build({ country, levels, source, previous }: Plan) {
 		progress.phase(`Simplifying ${id}`);
 		const { collection, tagTally } = buildBoundaries(raw, country, level);
 		progress.end(`${collection.features.length} boundaries`);
-		// osmium skips relations whose polygons it can't build: broken in OSM (the Overpass path
-		// would keep them as they are), or cut off at the extract's edge (often a neighbour's).
+		// osmium skips relations whose polygons it can't build: cut off at the extract's edge
+		// (normally a neighbour's), or broken in OSM (the Overpass path would keep them as they are).
 		const built = new Set(extracted.features.map((f) => String(f.properties['@id'])));
 		const unbuilt = extracted.relations.filter(
 			(r) => r.tags.admin_level === String(level) && !built.has(r.id)
 		);
-		if (unbuilt.length)
+		const cutOff = unbuilt.filter((r) => r.cutOff);
+		const broken = unbuilt.filter((r) => !r.cutOff);
+		const named = (rs: typeof unbuilt, max: number, ids: boolean) =>
+			rs
+				.slice(0, max)
+				.map((r) => `${r.tags.name ?? '?'}${ids ? ` (r${r.id})` : ''}`)
+				.join(', ') + (rs.length > max ? ', …' : '');
+		if (cutOff.length)
 			progress.log(
-				`${id}: ${unbuilt.length} relation(s) couldn't be assembled (invalid geometry, or cut off at the extract's edge): ${unbuilt
-					.slice(0, 10)
-					.map((r) => `${r.tags.name ?? '?'} (r${r.id})`)
-					.join(', ')}${unbuilt.length > 10 ? ', …' : ''}`
+				`${id}: ${cutOff.length} relation(s) cut off at the extract's edge (normally a neighbour's; its own country's extract has it complete): ${named(cutOff, 5, false)}`
+			);
+		// These are worth fixing on openstreetmap.org: all of them, with ids.
+		if (broken.length)
+			progress.log(
+				`${id}: ${broken.length} relation(s) couldn't be assembled although complete (invalid geometry in OSM): ${named(broken, Infinity, true)}`
 			);
 		if (collection.features.length === 0) {
 			progress.log(`${id}: no admin_level=${level} boundaries in the extract; not stored`);
