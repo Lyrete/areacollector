@@ -23,7 +23,7 @@
 	import 'maplibre-gl/dist/maplibre-gl.css';
 	import { bbox } from '@turf/turf';
 	import type { BoundaryCollection, LayerInfo, TrackCollection } from '#lib/types.ts';
-	import type { CollectedEntry, StoredTrack } from '#lib/store.svelte.ts';
+	import { visits, type CollectedEntry, type StoredTrack } from '#lib/store.svelte.ts';
 	import { highlight } from '#lib/highlight.svelte.ts';
 	import {
 		BASEMAPS,
@@ -314,7 +314,7 @@
 							: '') +
 						'<br>' +
 						(entry
-							? `Collected ${format.date(entry.firstDate)}`
+							? `Collected ${format.date(entry.firstDate)} · ${format.visits(visits(entry))}`
 							: '<span class="popup-muted">Not collected</span>')
 				)
 				.addTo(m);

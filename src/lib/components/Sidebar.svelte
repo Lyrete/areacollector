@@ -20,7 +20,8 @@
 	import { cn } from '#lib/utils.ts';
 	import { countryName, flag } from '#lib/geo.ts';
 	import { layers } from '#lib/layers.svelte.ts';
-	import type { CollectedEntry, StoredTrack } from '#lib/store.svelte.ts';
+	import { visits, type CollectedEntry, type StoredTrack } from '#lib/store.svelte.ts';
+	import * as ToggleGroup from '#lib/components/ui/toggle-group/index.ts';
 	import { ACCEPTED_TRACK_FILES } from '#lib/tracks.ts';
 	import { dev } from '$app/env';
 	import { CONNECTORS_ENABLED } from '#lib/features.ts';
@@ -66,13 +67,18 @@
 
 	const collator = new Intl.Collator(undefined, { sensitivity: 'base' });
 
-	/** Per visible layer: progress and the collected areas, sorted by name. */
+	/** Per visible layer: progress and the collected areas, by name or by most visits. */
 	const layerRows = $derived(
 		layers.visible.map(({ info, data }) => {
+			const byVisits = layers.collectedSort === 'visits';
 			const items = data.features
 				.filter((f) => collected[f.properties.id])
 				.map((f) => f.properties)
-				.sort((a, b) => collator.compare(a.name, b.name));
+				.sort(
+					(a, b) =>
+						(byVisits ? visits(collected[b.id]) - visits(collected[a.id]) : 0) ||
+						collator.compare(a.name, b.name)
+				);
 			const total = data.features.length;
 			return { info, items, total, pct: total ? (items.length / total) * 100 : 0 };
 		})
@@ -261,6 +267,25 @@
 						<p class="px-2 py-4 text-sm text-muted-foreground">
 							Nothing yet. Add a track to start collecting.
 						</p>
+					{:else}
+						<div class="flex justify-end px-2 pb-1">
+							<ToggleGroup.Root
+								type="single"
+								variant="outline"
+								size="sm"
+								aria-label="Sort collected areas"
+								value={layers.collectedSort}
+								onValueChange={(v) => {
+									// A single toggle group reports '' when the active item is clicked again.
+									if (v === 'name' || v === 'visits') layers.setCollectedSort(v);
+								}}
+							>
+								<ToggleGroup.Item value="name" class="h-7 px-2 text-xs">A–Z</ToggleGroup.Item>
+								<ToggleGroup.Item value="visits" class="h-7 px-2 text-xs">
+									Most visited
+								</ToggleGroup.Item>
+							</ToggleGroup.Root>
+						</div>
 					{/if}
 					{#each layerRows.filter((r) => r.items.length) as row (row.info.id)}
 						{#if layerRows.length > 1}
@@ -284,8 +309,13 @@
 								onblur={() => highlight.clear(p.id)}
 							>
 								<span class="truncate">{p.name}</span>
-								<span class="text-xs text-muted-foreground tabular-nums">
-									{format.date(collected[p.id].firstDate)}
+								<span class="flex shrink-0 items-center gap-2">
+									<Badge variant="secondary" class="tabular-nums" title="Tracks through this area">
+										{format.visits(visits(collected[p.id]))}
+									</Badge>
+									<span class="hidden text-xs text-muted-foreground tabular-nums sm:inline">
+										{format.date(collected[p.id].firstDate)}
+									</span>
 								</span>
 							</Button>
 						{/each}

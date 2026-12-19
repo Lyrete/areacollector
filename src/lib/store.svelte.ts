@@ -18,6 +18,9 @@ export type StoredTrack = {
 
 export type CollectedEntry = { firstDate: string; trackIds: string[] };
 
+/** Visits to an area: the tracks and synced activities that passed through it (each counts once). */
+export const visits = (entry: CollectedEntry) => entry.trackIds.length;
+
 const STORAGE_KEY = 'areacollector:v1';
 
 /**

@@ -1,4 +1,4 @@
-import { mkdir, readdir, readFile, rm, writeFile, rename } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, stat, writeFile, rename } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 
 /**
@@ -32,6 +32,8 @@ export type LayerStatus = {
 	checkedSequence?: number;
 	/** Display name derived when the layer was built (layer-names.ts), for layers not in config.ts. */
 	name?: { label: string; unit: string };
+	/** Set on a soft-deleted layer's backup (see deletedPath): when it was deleted (ISO time). */
+	deletedAt?: string;
 };
 
 export interface BoundaryStore {
@@ -48,6 +50,11 @@ export interface BoundaryStore {
 	/** Other files (e.g. a country's boundary basis for the Geofabrik update check). */
 	putFile(path: string, bytes: Uint8Array): Promise<void>;
 	readFile(path: string): Promise<Uint8Array | null>;
+	hasFile(path: string): Promise<boolean>;
+	/** Any file; nothing happens if it doesn't exist. */
+	deleteFile(path: string): Promise<void>;
+	/** Moves a file to another path, replacing what is there. */
+	moveFile(from: string, to: string): Promise<void>;
 }
 
 /** A country's boundary relations with their ways and nodes (osmium extract), from its last build. */
@@ -75,7 +82,13 @@ export async function writeManifest(store: BoundaryStore, layers: string[]) {
 	await store.putFile(MANIFEST_PATH, new TextEncoder().encode(json));
 }
 
-const statusPath = (id: string) => `boundaries/${id.replace('-', '/')}.json`;
+export const statusPath = (id: string) => `boundaries/${id.replace('-', '/')}.json`;
+
+/**
+ * Where a soft-deleted layer's files go (scripts/geofabrik/delete.ts): outside boundaries/, so the
+ * app never lists or serves them, but a rebuild can restore them.
+ */
+export const deletedPath = (path: string) => `deleted/${path}`;
 /** "FI-8" for boundaries/FI/8.json; null for data files and anything else. */
 export function layerIdFromStatusPath(path: string): string | null {
 	const m = /^boundaries\/([A-Z]{2})\/(\d{1,2})\.json$/.exec(path);
@@ -144,8 +157,33 @@ class BlobStore implements BoundaryStore {
 	}
 
 	async deleteData(path: string) {
+		await this.deleteFile(path);
+	}
+
+	async hasFile(path: string) {
+		const { head, BlobNotFoundError } = await this.#blob;
+		try {
+			await head(path, this.#auth);
+			return true;
+		} catch (e) {
+			if (e instanceof BlobNotFoundError) return false;
+			throw e;
+		}
+	}
+
+	async deleteFile(path: string) {
 		const { del } = await this.#blob;
 		await del(path, this.#auth);
+	}
+
+	async moveFile(from: string, to: string) {
+		const { rename } = await this.#blob;
+		await rename(from, to, {
+			...this.#auth,
+			access: 'private',
+			addRandomSuffix: false,
+			allowOverwrite: true
+		});
 	}
 
 	async listLayers() {
@@ -225,7 +263,24 @@ class FsStore implements BoundaryStore {
 	}
 
 	async deleteData(path: string) {
+		await this.deleteFile(path);
+	}
+
+	async hasFile(path: string) {
+		return stat(this.#file(path)).then(
+			(s) => s.isFile(),
+			() => false
+		);
+	}
+
+	async deleteFile(path: string) {
 		await rm(this.#file(path), { force: true });
+	}
+
+	async moveFile(from: string, to: string) {
+		const target = this.#file(to);
+		await mkdir(dirname(target), { recursive: true });
+		await rename(this.#file(from), target);
 	}
 
 	async listLayers() {

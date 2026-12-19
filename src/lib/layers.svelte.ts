@@ -15,10 +15,14 @@ function onePerCountry(ids: string[]) {
 	return ids.filter((id, i) => ids.findIndex((e) => countryOf(e) === countryOf(id)) === i);
 }
 
+export type CollectedSort = 'name' | 'visits';
+
 type Persisted = {
 	enabled: string[];
 	showSyncedTracks: boolean;
 	showUploadedTracks: boolean;
+	/** Order of the Collected list. */
+	collectedSort?: CollectedSort;
 	/** Layer ids the user has been shown (for the "new layers" popup). */
 	seen?: string[];
 };
@@ -37,6 +41,7 @@ class LayerStore {
 	errors = $state<Record<string, string>>({});
 	showSyncedTracks = $state(true);
 	showUploadedTracks = $state(true);
+	collectedSort = $state<CollectedSort>('name');
 	/** Layer ids already seen; null until first stored (then every current layer counts as seen). */
 	seen = $state<string[] | null>(null);
 
@@ -86,6 +91,7 @@ class LayerStore {
 				this.enabled = onePerCountry(saved.enabled);
 				this.showSyncedTracks = saved.showSyncedTracks;
 				this.showUploadedTracks = saved.showUploadedTracks;
+				this.collectedSort = saved.collectedSort === 'visits' ? 'visits' : 'name';
 				this.seen = saved.seen ?? null;
 				if (this.enabled.length !== saved.enabled.length) this.#save();
 			}
@@ -171,6 +177,11 @@ class LayerStore {
 		this.#save();
 	}
 
+	setCollectedSort(sort: CollectedSort) {
+		this.collectedSort = sort;
+		this.#save();
+	}
+
 	setOverlay(key: 'showSyncedTracks' | 'showUploadedTracks', on: boolean) {
 		this[key] = on;
 		this.#save();
@@ -223,6 +234,7 @@ class LayerStore {
 				enabled: this.enabled,
 				showSyncedTracks: this.showSyncedTracks,
 				showUploadedTracks: this.showUploadedTracks,
+				collectedSort: this.collectedSort,
 				seen: this.seen ?? undefined
 			};
 			localStorage.setItem(STORAGE_KEY, JSON.stringify(value));

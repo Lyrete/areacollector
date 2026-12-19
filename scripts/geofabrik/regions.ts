@@ -1,0 +1,198 @@
+/** Geofabrik's region index, and downloading the countries' extracts into the cache. */
+import { createHash } from 'node:crypto';
+import { createReadStream, createWriteStream, existsSync } from 'node:fs';
+import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { basename, resolve } from 'node:path';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { countryName } from '../../src/lib/countries';
+import { formatBytes, formatDuration } from '../lib/progress';
+import { CACHE_DIR, describe, GEOFABRIK, GEOFABRIK_URL, jobs, progress, step } from './context';
+import { fetchText, geofabrik } from './http';
+
+/**
+ * Geofabrik region id (as in its index, e.g. 'polynesie-francaise') per country code, for countries
+ * the index can't settle on its own: several regions list the code, or a smaller sub-region is wanted.
+ */
+export const GEOFABRIK_REGIONS: Record<string, string> = {};
+
+const INDEX_FILE = resolve(CACHE_DIR, 'index-v1-nogeom.json');
+const INDEX_MAX_AGE = 24 * 60 * 60 * 1000;
+
+export const md5Of = async (file: string) => {
+	const hash = createHash('md5');
+	await pipeline(createReadStream(file), hash);
+	return hash.digest('hex');
+};
+
+export type IndexRegion = {
+	id: string;
+	name: string;
+	parent?: string;
+	'iso3166-1:alpha2'?: string[];
+	urls: { pbf?: string; updates?: string };
+};
+
+export type Extract = { pbf: string; updates?: string; id: string };
+
+/** Geofabrik's region index (cached for a day). */
+export async function loadIndex(): Promise<IndexRegion[]> {
+	const age = await stat(INDEX_FILE).then(
+		(s) => Date.now() - s.mtimeMs,
+		() => Infinity
+	);
+	let text: string;
+	if (age < INDEX_MAX_AGE) text = await readFile(INDEX_FILE, 'utf8');
+	else {
+		text = await step('Geofabrik index', fetchText(`${GEOFABRIK_URL}/index-v1-nogeom.json`));
+		await mkdir(CACHE_DIR, { recursive: true });
+		await writeFile(INDEX_FILE + '.tmp', text);
+		await rename(INDEX_FILE + '.tmp', INDEX_FILE);
+	}
+	const json = JSON.parse(text) as { features: { properties: IndexRegion }[] };
+	return json.features.map((f) => f.properties);
+}
+
+export let index: Promise<IndexRegion[]> | undefined;
+
+/** The country's extract and its daily diffs, from Geofabrik's index (or GEOFABRIK_REGIONS). */
+export async function extractFor(country: string): Promise<Extract> {
+	const regions = await (index ??= loadIndex());
+	const override = GEOFABRIK_REGIONS[country];
+	const matches = override
+		? regions.filter((r) => r.id === override)
+		: regions.filter((r) => r.urls.pbf && r['iso3166-1:alpha2']?.includes(country));
+	if (override && !matches.length)
+		throw new Error(`GEOFABRIK_REGIONS names "${override}", which isn't in Geofabrik's index`);
+	if (!matches.length) throw new Error(`Geofabrik has no extract for ${countryName(country)}`);
+	if (matches.length > 1)
+		throw new Error(
+			`several Geofabrik regions cover ${countryName(country)} (${matches.map((r) => r.id).join(', ')}); pick one in GEOFABRIK_REGIONS in scripts/geofabrik/regions.ts`
+		);
+	// Downloads go through GEOFABRIK_URL (a mock in tests).
+	const { id, urls } = matches[0];
+	return {
+		id,
+		pbf: urls.pbf!.replace(GEOFABRIK, GEOFABRIK_URL),
+		updates: urls.updates?.replace(GEOFABRIK, GEOFABRIK_URL)
+	};
+}
+
+/** "finland" for …/finland-latest.osm.pbf. */
+export const extractName = (url: string) =>
+	basename(new URL(url).pathname).replace(/-latest\.osm\.pbf$/, '');
+export const extractUrl = (url: string) => url;
+export const extractFile = (url: string) => resolve(CACHE_DIR, basename(new URL(url).pathname));
+
+/** Whether the cached extract is the one with this md5. */
+export const isCached = async (region: string, md5: string) =>
+	existsSync(extractFile(region)) &&
+	(await readFile(extractFile(region) + '.md5', 'utf8').catch(() => '')).trim() === md5;
+
+/** Downloads an extract into the cache, checking its md5; reports each chunk's size. */
+export async function download(region: string, md5: string, onBytes: (n: number) => void) {
+	const file = extractFile(region);
+	await mkdir(CACHE_DIR, { recursive: true });
+	// A retry starts over (rewriting the .part file); progress counts the lost bytes back out.
+	const got = await geofabrik(extractUrl(region), async (res) => {
+		if (!res.body) throw new Error('empty response');
+		const hash = createHash('md5');
+		let received = 0;
+		const count = new Transform({
+			transform(chunk: Buffer, _enc, cb) {
+				hash.update(chunk);
+				received += chunk.length;
+				onBytes(chunk.length);
+				cb(null, chunk);
+			}
+		});
+		try {
+			await pipeline(
+				Readable.fromWeb(res.body as import('node:stream/web').ReadableStream),
+				count,
+				createWriteStream(file + '.part')
+			);
+		} catch (e) {
+			onBytes(-received);
+			throw e;
+		}
+		return hash.digest('hex');
+	});
+	if (got !== md5) {
+		await rm(file + '.part', { force: true });
+		throw new Error(
+			`Downloaded ${extractName(region)} has md5 ${got}, expected ${md5} (updated meanwhile? retry)`
+		);
+	}
+	await rename(file + '.part', file);
+	await writeFile(file + '.md5', md5);
+}
+
+/** Size of an extract, for the progress total (undefined if the server doesn't say). */
+export async function sizeOf(region: string) {
+	const length = await geofabrik(
+		extractUrl(region),
+		async (res) => res.headers.get('content-length'),
+		{ method: 'HEAD' }
+	).catch(() => null);
+	return Number(length) || undefined;
+}
+
+/**
+ * Downloads the extracts at most `jobs` at a time, with one combined progress line.
+ * Returns the error per region that failed.
+ */
+export async function downloadAll(items: { region: string; md5: string }[]) {
+	const errors = new Map<string, unknown>();
+	if (!items.length) return errors;
+	const sizes = await Promise.all(items.map((i) => sizeOf(i.region)));
+	const total = sizes.every((n) => n !== undefined)
+		? sizes.reduce((a: number, n) => a + n!, 0)
+		: undefined;
+	const names = items.map((i) => extractName(i.region)).join(', ');
+	progress.phase(`Downloading ${names}`, { done: 0, total, unit: 'bytes' });
+	const started = Date.now();
+	const active = new Set<string>();
+	// Queued and active extracts: the label drops each one as it finishes.
+	const remaining = items.map((i) => extractName(i.region));
+	let done = 0;
+	const report = () => {
+		const sec = (Date.now() - started) / 1000;
+		const speed = sec >= 1 ? ` · ${formatBytes(Math.round(done / sec))}/s` : '';
+		const label = remaining.length ? `Downloading ${remaining.join(', ')}` : 'Downloading';
+		progress.update({ label, done, detail: `${active.size} active${speed}` });
+	};
+	const queue = [...items];
+	await Promise.all(
+		Array.from({ length: Math.min(jobs, items.length) }, async () => {
+			for (let item = queue.shift(); item; item = queue.shift()) {
+				const name = extractName(item.region);
+				active.add(name);
+				const itemStarted = Date.now();
+				let got = 0;
+				try {
+					await download(item.region, item.md5, (n) => {
+						got += n;
+						done += n;
+						report();
+					});
+					progress.log(
+						`✓ ${name} · ${formatBytes(got)} · ${formatDuration(Date.now() - itemStarted)}`
+					);
+				} catch (e) {
+					// Keep the total meaningful: count the failed download's missing part as done.
+					const size = sizes[items.indexOf(item)];
+					if (size !== undefined) done += Math.max(0, size - got);
+					errors.set(item.region, e);
+					progress.log(`${name}: download failed: ${describe(e)}`);
+				} finally {
+					active.delete(name);
+					remaining.splice(remaining.indexOf(name), 1);
+					report();
+				}
+			}
+		})
+	);
+	progress.end(formatBytes(done));
+	return errors;
+}

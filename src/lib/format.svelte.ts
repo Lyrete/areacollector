@@ -79,6 +79,8 @@ class Format {
 	date = (d: string | Date) => this.#f.date(d);
 	percent = (fraction: number) => this.#f.percent(fraction);
 	count = (n: number) => this.#f.count(n);
+	/** "1 visit", "12 visits" (the app's text is English; the number follows the format). */
+	visits = (n: number) => `${this.count(n)} ${n === 1 ? 'visit' : 'visits'}`;
 
 	/** A sample of a choice's formats, for the Settings menu. */
 	sample(value: string) {

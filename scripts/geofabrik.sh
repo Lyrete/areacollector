@@ -1,6 +1,7 @@
 #!/bin/sh
 # Runs scripts/geofabrik-upload.ts in Docker (Node + osmium, nothing to install locally).
 #   pnpm data:geofabrik:docker [FI-8 SE-7 …] [--force] [--local]
+#   pnpm data:geofabrik:docker --delete [--hard] FI-10 …   (asks first; --yes skips the question)
 # The Blob token comes from .env.local (BLOB_READ_WRITE_TOKEN=…, quoted or not). Downloads are cached in data/geofabrik/.
 set -eu
 cd "$(dirname "$0")/.."
@@ -17,6 +18,7 @@ ENV_FILE=""
 if [ -f .env.local ]; then ENV_FILE="-v $PWD/.env.local:/app/.env.local:ro"; fi
 TTY=""
 if [ -t 1 ]; then TTY="-t"; fi # progress bar in terminals, plain lines otherwise
+if [ -t 0 ]; then TTY="$TTY -i"; fi # so --delete can ask
 # shellcheck disable=SC2086 # ENV_FILE and TTY are intentionally split / dropped when empty
 exec docker run --rm $TTY \
 	--user "$(id -u):$(id -g)" \
