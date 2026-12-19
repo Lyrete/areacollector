@@ -59,7 +59,9 @@ const keptFields = (previous: LayerStatus | null) => ({
 	features: previous?.features,
 	refreshedAt: previous?.refreshedAt,
 	source: previous?.source,
-	sourceMd5: previous?.sourceMd5
+	sourceMd5: previous?.sourceMd5,
+	sourceSequence: previous?.sourceSequence,
+	checkedSequence: previous?.checkedSequence
 });
 
 /**
@@ -74,12 +76,14 @@ export async function storeLayer(
 		previous,
 		startedAt = new Date().toISOString(),
 		source,
-		sourceMd5
+		sourceMd5,
+		sourceSequence
 	}: {
 		previous: LayerStatus | null;
 		startedAt?: string;
 		source: NonNullable<LayerStatus['source']>;
 		sourceMd5?: string;
+		sourceSequence?: number;
 	}
 ): Promise<{ unchanged: boolean; bytes: number; status: LayerStatus }> {
 	const json = JSON.stringify(fc);
@@ -104,7 +108,8 @@ export async function storeLayer(
 		startedAt,
 		processing: PROCESSING_VERSION,
 		source,
-		sourceMd5
+		sourceMd5,
+		sourceSequence
 	};
 	await store.setStatus(id, status);
 	if (previous?.dataPath && previous.dataPath !== dataPath) {

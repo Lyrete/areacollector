@@ -5,11 +5,13 @@ name: Pull OSM data from Geofabrik and process
 
 on:
   schedule:
-    - cron: '17 4 * * 1' # Mondays 04:17 UTC (Geofabrik publishes new extracts daily)
+    # 04:17 UTC on days 1, 7, 13, 19, 25 and 31: at most 6 days apart, so the image cache (dropped
+    # after 7 unused days) never expires between runs. Geofabrik publishes new extracts daily.
+    - cron: '17 4 */6 * *'
   workflow_dispatch:
     inputs:
       layers:
-        description: 'Layers, e.g. "FI-8 SWE-7 iceland-6" (empty: every default layer)'
+        description: 'Layers, e.g. "FI-8 SWE-7 iceland-6" (empty: every stored layer, plus the defaults)'
         required: false
         default: ''
       force:
@@ -30,14 +32,24 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Build image
-        run: docker build --quiet -f docker/geofabrik/Dockerfile -t areacollector-geofabrik .
+      # Layers are cached in the Actions cache: the osmium and dependency installs only rerun when the
+      # base image, Dockerfile or lockfile change.
+      - uses: docker/setup-buildx-action@v4
 
-      - name: Download, process and upload
+      - name: Build image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: docker/geofabrik/Dockerfile
+          tags: areacollector-geofabrik
+          load: true
+          cache-from: type=gha,scope=geofabrik
+          cache-to: type=gha,scope=geofabrik,mode=max
+
+      - name: Check inputs
         env:
           BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
           LAYERS: ${{ inputs.layers }}
-          FORCE: ${{ inputs.force }}
         run: |
           if [ -z "$BLOB_READ_WRITE_TOKEN" ]; then
             echo "::error::Add the repository secret BLOB_READ_WRITE_TOKEN (Settings → Secrets and variables → Actions)."
@@ -48,12 +60,37 @@ jobs:
             echo "::error::layers must look like \"FI-8 SE-7\" (got \"$LAYERS\")"
             exit 1
           fi
-          ARGS="$LAYERS --progress=ci --progress-interval=30"
-          if [ "$FORCE" = "true" ]; then ARGS="$ARGS --force"; fi
           mkdir -p data
+
+      # Reads Geofabrik's daily diffs (about 1 MB a day per country) since each country's last build
+      # and lists the layers whose boundaries they touch. Skipped when forced.
+      - name: Check for updates
+        id: check
+        if: ${{ !inputs.force }}
+        env:
+          BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
+          LAYERS: ${{ inputs.layers }}
+        run: |
           # shellcheck disable=SC2086
           docker run --rm \
             --user "$(id -u):$(id -g)" \
             -v "$PWD/data:/app/data" \
             -e BLOB_READ_WRITE_TOKEN \
-            areacollector-geofabrik $ARGS
+            areacollector-geofabrik $LAYERS --check --output data/check.json --progress=ci
+          echo "layers=$(jq -r '.layers | join(" ")' data/check.json)" >> "$GITHUB_OUTPUT"
+          cat data/check.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Download, process and upload
+        if: ${{ inputs.force || steps.check.outputs.layers != '' }}
+        env:
+          BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
+          # Forced: the requested layers (empty: all). Otherwise the ones the check found.
+          LAYERS: ${{ inputs.force && inputs.layers || steps.check.outputs.layers }}
+        run: |
+          # --force: the check already decided (or was skipped on purpose).
+          # shellcheck disable=SC2086
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -v "$PWD/data:/app/data" \
+            -e BLOB_READ_WRITE_TOKEN \
+            areacollector-geofabrik $LAYERS --force --progress=ci --progress-interval=30

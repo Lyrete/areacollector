@@ -3,18 +3,20 @@
  * boundary store (Vercel Blob), as an alternative to the server's Overpass refresh.
  * Runs locally (the extracts are large), normally in Docker: `pnpm data:geofabrik:docker`.
  *
- *   pnpm data:geofabrik                      every default layer (config.ts DEFAULT_LAYERS)
+ *   pnpm data:geofabrik                      every layer in the store, plus config.ts DEFAULT_LAYERS
  *   pnpm data:geofabrik FI-8 SE-7            only these layers (FIN-8 or finland-8 work too)
- *   pnpm data:geofabrik --force              rebuild even if the extract hasn't changed
+ *   pnpm data:geofabrik --force              rebuild without checking for changes
+ *   pnpm data:geofabrik --check --output f   only decide which layers need a rebuild (JSON to f)
  *   pnpm data:geofabrik FI-8 --input x.pbf   use a local extract instead of downloading
  *   pnpm data:geofabrik --local              also write data/boundaries/<CC>/<LEVEL>.geojson
  *   pnpm data:geofabrik --jobs 1             downloads at a time (default 2; Geofabrik is a free service)
  *
  * Each country's extract is found in Geofabrik's region index (by ISO 3166-1 code).
  *
- * 1. Per country, compare Geofabrik's .md5 with the one the stored layers were built from (skip if
- *    unchanged).
- * 2. Download the extracts that changed into data/geofabrik/ (reused while current), a few at a time.
+ * 1. Per country, check Geofabrik's daily diffs since the last build: a rebuild is only needed if
+ *    they touch a boundary relation at our levels (or 2, the border), or one of its ways or nodes.
+ *    The boundary objects of the last build are kept in the store (boundaries/<CC>/source.osm.pbf).
+ * 2. Download the extracts of the countries to rebuild into data/geofabrik/, a few at a time.
  * 3. Per country, keep only boundary relations with osmium, assemble them, and process them exactly
  *    like Overpass data.
  *
@@ -35,6 +37,7 @@ import { countryName, toAlpha2 } from '../src/lib/countries';
 import { boundaryPath, buildBoundaries, type RawBoundary } from '../src/lib/server/boundaries';
 import { storeLayer } from '../src/lib/server/boundary-refresh';
 import {
+	basisPath,
 	PROCESSING_VERSION,
 	storeFromEnv,
 	type LayerStatus
@@ -54,6 +57,8 @@ const GEOFABRIK_URL = (process.env.GEOFABRIK_URL || GEOFABRIK).replace(/\/$/, ''
 const CACHE_DIR = resolve(DATA_DIR, 'geofabrik');
 const INDEX_FILE = resolve(CACHE_DIR, 'index-v1-nogeom.json');
 const INDEX_MAX_AGE = 24 * 60 * 60 * 1000;
+/** More daily diffs than this to check: just rebuild (downloading the extract is about as cheap). */
+const MAX_DIFFS = 90;
 const run = promisify(execFile);
 
 const { mode, intervalSec, rest } = parseProgressArgs(process.argv.slice(2));
@@ -61,16 +66,20 @@ const progress = createProgress({ name: 'data:geofabrik', mode, intervalSec });
 const flags = new Set<string>();
 const ids: string[] = [];
 let input: string | undefined;
+let output: string | undefined;
 let jobs = 2;
 for (let i = 0; i < rest.length; i++) {
 	const a = rest[i];
 	if (a === '--input') {
 		if (!rest[i + 1]) fail('--input needs a file');
 		input = resolve(rest[++i]);
+	} else if (a === '--output') {
+		if (!rest[i + 1]) fail('--output needs a file');
+		output = resolve(rest[++i]);
 	} else if (a === '--jobs') {
 		jobs = Number(rest[++i]);
 		if (!Number.isInteger(jobs) || jobs < 1 || jobs > 4) fail('--jobs takes 1 to 4');
-	} else if (a === '--force' || a === '--local') flags.add(a);
+	} else if (a === '--force' || a === '--local' || a === '--check') flags.add(a);
 	else if (a.startsWith('--')) fail(`Unknown option ${a}`);
 	else ids.push(a);
 }
@@ -83,7 +92,25 @@ function fail(msg: string): never {
 
 type Target = { country: string; level: number };
 
-function parseTargets(): Map<string, number[]> {
+/** Without layer arguments: every layer in the store, plus the defaults (built even before they exist). */
+async function storedAndDefaultLayers(): Promise<Target[]> {
+	const stored = await step('Blob store', storeFromEnv({ explicitToken: true })!.listLayers());
+	const ids = new Set(stored);
+	const newDefaults = DEFAULT_LAYERS.filter((t) => !ids.has(layerId(t.country, t.level)));
+	const targets = [
+		...stored.map((id) => {
+			const [country, level] = id.split('-');
+			return { country, level: Number(level) };
+		}),
+		...newDefaults
+	];
+	progress.log(
+		`Layers: ${targets.map((t) => layerId(t.country, t.level)).join(', ')} (${stored.length} stored, ${newDefaults.length} new default${newDefaults.length === 1 ? '' : 's'})`
+	);
+	return targets;
+}
+
+async function parseTargets(): Promise<Map<string, number[]>> {
 	const unknown: string[] = [];
 	const targets: Target[] = ids.length
 		? ids.flatMap((id) => {
@@ -97,13 +124,18 @@ function parseTargets(): Map<string, number[]> {
 				}
 				return [{ country, level: Number(m[2]) }];
 			})
-		: DEFAULT_LAYERS;
+		: await storedAndDefaultLayers().catch((e) =>
+				fail(`Couldn't list the stored layers: ${describe(e)}`)
+			);
 	if (unknown.length)
 		fail(
 			`Not an ISO 3166 country code or English country name: ${unknown.map((u) => `"${u}"`).join(', ')}`
 		);
 	const byCountry = new Map<string, number[]>();
-	for (const t of targets) byCountry.set(t.country, [...(byCountry.get(t.country) ?? []), t.level]);
+	for (const t of targets) {
+		const levels = byCountry.get(t.country) ?? [];
+		if (!levels.includes(t.level)) byCountry.set(t.country, [...levels, t.level]);
+	}
 	if (input && byCountry.size > 1) fail('--input takes one country’s layers only');
 	return byCountry;
 }
@@ -125,8 +157,10 @@ type IndexRegion = {
 	name: string;
 	parent?: string;
 	'iso3166-1:alpha2'?: string[];
-	urls: { pbf?: string };
+	urls: { pbf?: string; updates?: string };
 };
+
+type Extract = { pbf: string; updates?: string; id: string };
 
 /** Geofabrik's region index (cached for a day). */
 async function loadIndex(): Promise<IndexRegion[]> {
@@ -148,8 +182,8 @@ async function loadIndex(): Promise<IndexRegion[]> {
 
 let index: Promise<IndexRegion[]> | undefined;
 
-/** The URL of the country's .osm.pbf extract, from Geofabrik's index (or GEOFABRIK_REGIONS). */
-async function extractFor(country: string): Promise<string> {
+/** The country's extract and its daily diffs, from Geofabrik's index (or GEOFABRIK_REGIONS). */
+async function extractFor(country: string): Promise<Extract> {
 	const regions = await (index ??= loadIndex());
 	const override = GEOFABRIK_REGIONS[country];
 	const matches = override
@@ -163,7 +197,12 @@ async function extractFor(country: string): Promise<string> {
 			`several Geofabrik regions cover ${countryName(country)} (${matches.map((r) => r.id).join(', ')}); pick one in GEOFABRIK_REGIONS in ${import.meta.filename}`
 		);
 	// Downloads go through GEOFABRIK_URL (a mock in tests).
-	return matches[0].urls.pbf!.replace(GEOFABRIK, GEOFABRIK_URL);
+	const { id, urls } = matches[0];
+	return {
+		id,
+		pbf: urls.pbf!.replace(GEOFABRIK, GEOFABRIK_URL),
+		updates: urls.updates?.replace(GEOFABRIK, GEOFABRIK_URL)
+	};
 }
 
 /** "finland" for …/finland-latest.osm.pbf. */
@@ -318,7 +357,7 @@ async function extractBoundaries(country: string, pbf: string) {
 		.filter((line) => line.startsWith('r'))
 		.map((line) => ({ id: line.slice(1, line.indexOf(' ')), tags: oplTags(line) }));
 	progress.end(`${features.length} of ${relations.length} boundary relations assembled`);
-	return { features, relations };
+	return { features, relations, filtered };
 }
 
 /** Tags of an OPL line ("… Tkey=value,key2=value2 …", special characters as %hex%). */
@@ -361,38 +400,201 @@ type Plan = {
 	previous: Map<number, LayerStatus | null>;
 };
 
-/** Reads the extract's md5 and the stored layers; null if they're already built from it. */
-async function check(country: string, levels: number[]): Promise<Plan | null> {
+type Decision = {
+	country: string;
+	levels: number[];
+	rebuild: boolean;
+	reason: string;
+	/** What to build (missing if the check itself failed). */
+	plan?: Plan;
+};
+
+/** Path of daily diff `seq` under the updates URL: 5005 → 000/005/005.osc.gz. */
+const diffPath = (seq: number) =>
+	String(seq)
+		.padStart(9, '0')
+		.replace(/^(\d{3})(\d{3})(\d{3})$/, '$1/$2/$3') + '.osc.gz';
+
+/** Downloads the daily diffs after `from` up to `to` (cached); null if one is gone from the server. */
+async function downloadDiffs(extract: Extract, from: number, to: number) {
+	const dir = resolve(CACHE_DIR, 'updates', extract.id);
+	await mkdir(dir, { recursive: true });
+	const files: string[] = [];
+	for (let seq = from + 1; seq <= to; seq++) {
+		const file = resolve(dir, `${seq}.osc.gz`);
+		if (!existsSync(file)) {
+			const url = `${extract.updates}/${diffPath(seq)}`;
+			const res = await fetch(url, { headers: { 'User-Agent': 'areacollector/0.1' } });
+			if (res.status === 404) return null;
+			if (!res.ok) throw new Error(`${url} responded ${res.status}`);
+			await writeFile(file + '.part', new Uint8Array(await res.arrayBuffer()));
+			await rename(file + '.part', file);
+		}
+		files.push(file);
+	}
+	return files;
+}
+
+const BORDER_LEVEL = 2; // the country's border, used to keep boundaries inside the country
+
+/**
+ * What the diffs change among our boundaries: relations tagged boundary=administrative at the
+ * levels (or 2), and objects in the basis (those relations with their ways and nodes).
+ */
+async function boundaryChanges(country: string, basis: string, diffs: string[], levels: number[]) {
+	const work = resolve(CACHE_DIR, 'check', country);
+	await mkdir(work, { recursive: true });
+	const wanted = new Set([...levels, BORDER_LEVEL].map(String));
+	// All the days as one change set (latest version of each object).
+	const merged = resolve(work, 'changes.osc.gz');
+	await run('osmium', ['merge-changes', '-s', ...diffs, '-o', merged, '--overwrite']);
+	const opl = resolve(work, 'changes.opl');
+	await run('osmium', ['cat', merged, '-f', 'opl', '-o', opl, '--overwrite']);
+	const ids: string[] = [];
+	let tagged = 0;
+	for (const line of (await readFile(opl, 'utf8')).split('\n')) {
+		if (!line) continue;
+		ids.push(line.slice(0, line.indexOf(' ')));
+		if (line.startsWith('r')) {
+			const tags = oplTags(line);
+			if (tags.boundary === 'administrative' && wanted.has(tags.admin_level)) tagged++;
+		}
+	}
+	// The basis at our levels (tags-filter keeps the relations' ways and nodes), then which of the
+	// changed objects are in it.
+	const levelBasis = resolve(work, 'basis-levels.osm.pbf');
+	await run('osmium', [
+		'tags-filter',
+		basis,
+		`r/admin_level=${[...wanted].join(',')}`,
+		'-o',
+		levelBasis,
+		'--overwrite'
+	]);
+	const idFile = resolve(work, 'ids.txt');
+	await writeFile(idFile, ids.join('\n') + '\n');
+	const hits = resolve(work, 'hits.opl');
+	// getid exits with 1 when some ids aren't found, which is the normal case here.
+	await run('osmium', [
+		'getid',
+		levelBasis,
+		'-i',
+		idFile,
+		'-f',
+		'opl',
+		'-o',
+		hits,
+		'--overwrite'
+	]).catch((e: { code?: number }) => {
+		if (e.code !== 1) throw e;
+	});
+	const counts = { relations: 0, ways: 0, nodes: 0 };
+	for (const line of (await readFile(hits, 'utf8')).split('\n')) {
+		if (line[0] === 'r') counts.relations++;
+		else if (line[0] === 'w') counts.ways++;
+		else if (line[0] === 'n') counts.nodes++;
+	}
+	return { changed: ids.length, tagged, ...counts };
+}
+
+/** Whether the country's layers need a rebuild, and why. */
+async function decide(country: string, levels: number[]): Promise<Decision> {
 	const store = storeFromEnv({ explicitToken: true })!;
 	progress.phase(`Checking ${country} for updates`);
-	const region = input ? '' : await extractFor(country);
-	const md5 = input
-		? await md5Of(input)
-		: (await step('Geofabrik', fetchText(`${region}.md5`))).trim().split(/\s+/)[0];
+	const extract = input ? null : await extractFor(country);
 	const previous = new Map(
 		await step(
 			'Blob store',
 			Promise.all(levels.map(async (l) => [l, await store.getStatus(layerId(country, l))] as const))
 		)
 	);
-	const current = [...previous.values()].every(
-		(s) =>
-			s?.source === 'geofabrik' &&
-			s.sourceMd5 === md5 &&
-			s.processing === PROCESSING_VERSION &&
-			s.dataPath
-	);
-	if (current && !flags.has('--force')) {
-		progress.end(`extract unchanged (md5 ${md5}), skipping`);
-		return null;
+	const md5 = async () =>
+		input
+			? await md5Of(input)
+			: (await step('Geofabrik', fetchText(`${extract!.pbf}.md5`))).trim().split(/\s+/)[0];
+	const rebuild = async (reason: string): Promise<Decision> => {
+		const plan = { country, levels, region: extract?.pbf ?? '', md5: await md5(), previous };
+		progress.end(`rebuild: ${reason}`);
+		return { country, levels, rebuild: true, reason, plan };
+	};
+	const unchanged = (reason: string): Decision => {
+		progress.end(`unchanged: ${reason}`);
+		return { country, levels, rebuild: false, reason };
+	};
+
+	if (flags.has('--force')) return rebuild('--force');
+	const statuses = [...previous.values()];
+	const missing = levels.filter((l) => !previous.get(l)?.dataPath);
+	if (missing.length)
+		return rebuild(`no stored ${missing.map((l) => layerId(country, l)).join(', ')} yet`);
+	if (statuses.some((s) => s!.source !== 'geofabrik'))
+		return rebuild('a layer was last built from Overpass');
+	if (statuses.some((s) => s!.processing !== PROCESSING_VERSION))
+		return rebuild('processing changed since the last build');
+	if (input) {
+		const sum = await md5();
+		return statuses.every((s) => s!.sourceMd5 === sum)
+			? unchanged(`same input file (md5 ${sum})`)
+			: rebuild('different input file');
 	}
-	progress.end(current ? `md5 ${md5} (--force)` : `update needed (md5 ${md5})`);
-	return { country, levels, region, md5, previous };
+	const since = Math.min(...statuses.map((s) => s!.checkedSequence ?? s!.sourceSequence ?? NaN));
+	if (!Number.isFinite(since)) return rebuild('the last build predates update checks');
+	if (!extract!.updates) return rebuild('Geofabrik has no daily diffs for this region');
+
+	const state = await step('Geofabrik', fetchText(`${extract!.updates}/state.txt`));
+	const current = Number(/^sequenceNumber=(\d+)/m.exec(state)?.[1]);
+	if (!Number.isFinite(current)) throw new Error(`Unreadable state.txt for ${extract!.id}`);
+	if (current <= since) return unchanged(`no new diffs since ${since}`);
+	if (current - since > MAX_DIFFS)
+		return rebuild(`${current - since} days of diffs to check; rebuilding instead`);
+	const basisBytes = await step('Blob store', store.readFile(basisPath(country)));
+	if (!basisBytes) return rebuild('no stored boundary basis');
+
+	progress.phase(`Checking ${country}: ${current - since} daily diff(s) after ${since}`);
+	const diffs = await step('Geofabrik', downloadDiffs(extract!, since, current));
+	if (!diffs) return rebuild(`a diff after ${since} is no longer on Geofabrik`);
+	const basis = resolve(CACHE_DIR, 'check', country, 'basis.osm.pbf');
+	await mkdir(dirname(basis), { recursive: true });
+	await writeFile(basis, basisBytes);
+	const c = await boundaryChanges(country, basis, diffs, levels);
+	const n = (count: number, what: string) => `${count} ${what}${count === 1 ? '' : 's'}`;
+	const touched = [
+		c.tagged && `${n(c.tagged, 'boundary relation')} at our levels`,
+		c.relations && `${n(c.relations, 'relation')} we use`,
+		c.ways && `${n(c.ways, 'way')} we use`,
+		c.nodes && `${n(c.nodes, 'node')} we use`
+	].filter(Boolean);
+	const days = current === since + 1 ? `diff ${current}` : `diffs ${since + 1}–${current}`;
+	if (touched.length) return rebuild(`${days} change ${touched.join(', ')}`);
+	// Nothing for us: remember how far we've looked, so the next check starts there.
+	await step(
+		'Blob store',
+		Promise.all(
+			levels.map((l) =>
+				store.setStatus(layerId(country, l), { ...previous.get(l)!, checkedSequence: current })
+			)
+		)
+	);
+	return unchanged(`${days} change ${n(c.changed, 'object')}, none of our boundaries`);
+}
+
+/** The replication sequence in an extract's header (undefined if it has none). */
+async function sequenceOf(pbf: string) {
+	const { stdout } = await run('osmium', [
+		'fileinfo',
+		'-g',
+		'header.option.osmosis_replication_sequence_number',
+		pbf
+	]).catch(() => ({ stdout: '' }));
+	const seq = Number(stdout.trim());
+	return stdout.trim() && Number.isFinite(seq) ? seq : undefined;
 }
 
 async function build({ country, levels, region, md5, previous }: Plan) {
 	const store = storeFromEnv({ explicitToken: true })!;
-	const extracted = await extractBoundaries(country, input ?? extractFile(region));
+	const pbf = input ?? extractFile(region);
+	const extracted = await extractBoundaries(country, pbf);
+	const sourceSequence = await sequenceOf(pbf);
 	const features = inCountry(country, extracted.features);
 	const raw: RawBoundary[] = features.map((f) => ({
 		relationId: f.properties['@id'],
@@ -426,7 +628,8 @@ async function build({ country, levels, region, md5, previous }: Plan) {
 		const { unchanged, bytes, status } = await storeLayer(store, id, collection, {
 			previous: previous.get(level) ?? null,
 			source: 'geofabrik',
-			sourceMd5: md5
+			sourceMd5: md5,
+			sourceSequence
 		});
 		progress.log(
 			`${id}: ${unchanged ? 'unchanged' : 'stored'} · ${collection.features.length} boundaries · ${formatBytes(bytes)} · ${status.version}`
@@ -439,6 +642,8 @@ async function build({ country, levels, region, md5, previous }: Plan) {
 			progress.log(`${id}: wrote ${file}`);
 		}
 	}
+	// The basis of the next update check: this build's boundary objects.
+	await step('Blob store', store.putFile(basisPath(country), await readFile(extracted.filtered)));
 }
 
 // The Blob token lives in .env.local (Node's parser handles quoted values; set variables win).
@@ -485,16 +690,45 @@ function failed(country: string, e: unknown) {
 	process.exitCode = 1;
 }
 
-// 1. Which countries have a new extract.
-const plans: Plan[] = [];
-for (const [country, levels] of parseTargets()) {
+// 1. Which countries need a rebuild. A failed check counts as one (the rebuild reports the problem).
+const decisions: Decision[] = [];
+for (const [country, levels] of await parseTargets()) {
 	try {
-		const plan = await check(country, levels);
-		if (plan) plans.push(plan);
+		decisions.push(await decide(country, levels));
 	} catch (e) {
 		failed(country, e);
+		decisions.push({ country, levels, rebuild: true, reason: `check failed: ${describe(e)}` });
 	}
 }
+if (output) {
+	const result = {
+		layers: decisions
+			.filter((d) => d.rebuild)
+			.flatMap((d) => d.levels.map((l) => layerId(d.country, l))),
+		countries: Object.fromEntries(
+			decisions.map((d) => [d.country, { rebuild: d.rebuild, reason: d.reason }])
+		)
+	};
+	await mkdir(dirname(output), { recursive: true });
+	await writeFile(output, JSON.stringify(result, null, 2) + '\n');
+	// The same as a Markdown table next to it (for the GitHub Actions job summary).
+	const cell = (text: string) => text.replace(/\|/g, '/').replace(/\s*\n\s*/g, ' ');
+	const table = [
+		'| Country | Layers | Rebuild | Why |',
+		'|---|---|---|---|',
+		...decisions.map(
+			(d) =>
+				`| ${d.country} | ${d.levels.map((l) => layerId(d.country, l)).join(', ')} | ${d.rebuild ? 'yes' : 'no'} | ${cell(d.reason)} |`
+		)
+	];
+	await writeFile(output.replace(/(\.json)?$/, '.md'), table.join('\n') + '\n');
+}
+if (flags.has('--check')) {
+	// The check's own failures become rebuilds for the next step, which reports them if they persist.
+	process.exitCode = 0;
+	process.exit();
+}
+const plans = decisions.flatMap((d) => (d.plan ? [d.plan] : []));
 
 // 2. Download them (a few at a time), unless cached or given with --input.
 // Countries sharing an extract (IL and PS: israel-and-palestine) download it once.

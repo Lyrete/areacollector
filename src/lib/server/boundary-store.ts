@@ -1,4 +1,4 @@
-import { mkdir, readFile, rm, writeFile, rename } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, writeFile, rename } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 
 /**
@@ -26,6 +26,10 @@ export type LayerStatus = {
 	source?: 'overpass' | 'geofabrik';
 	/** md5 of the Geofabrik extract the data was built from (see scripts/geofabrik-upload.ts). */
 	sourceMd5?: string;
+	/** Replication sequence of that extract (the number of Geofabrik's daily diff it includes). */
+	sourceSequence?: number;
+	/** Geofabrik's daily diffs up to this sequence were checked and didn't touch the boundaries. */
+	checkedSequence?: number;
 };
 
 export interface BoundaryStore {
@@ -36,9 +40,24 @@ export interface BoundaryStore {
 	/** The data at a path, or null if it doesn't exist. */
 	readData(path: string): Promise<ReadableStream<Uint8Array> | null>;
 	deleteData(path: string): Promise<void>;
+	/** Ids of the layers that have a status in the store ("FI-8"), sorted. */
+	listLayers(): Promise<string[]>;
+	/** Other files (e.g. a country's boundary basis for the Geofabrik update check). */
+	putFile(path: string, bytes: Uint8Array): Promise<void>;
+	readFile(path: string): Promise<Uint8Array | null>;
 }
 
+/** A country's boundary relations with their ways and nodes (osmium extract), from its last build. */
+export const basisPath = (country: string) => `boundaries/${country}/source.osm.pbf`;
+
 const statusPath = (id: string) => `boundaries/${id.replace('-', '/')}.json`;
+/** "FI-8" for boundaries/FI/8.json; null for data files and anything else. */
+export function layerIdFromStatusPath(path: string): string | null {
+	const m = /^boundaries\/([A-Z]{2})\/(\d{1,2})\.json$/.exec(path);
+	return m ? `${m[1]}-${m[2]}` : null;
+}
+const sortedIds = (paths: string[]) =>
+	[...new Set(paths.map(layerIdFromStatusPath).filter((id) => id !== null))].sort();
 /** Named by content hash: identical data keeps its path (and its cached responses). */
 const dataPath = (id: string, hash: string) => `boundaries/${id.replace('-', '/')}-${hash}.geojson`;
 
@@ -98,6 +117,37 @@ class BlobStore implements BoundaryStore {
 		const { del } = await this.#blob;
 		await del(path, this.#auth);
 	}
+
+	async listLayers() {
+		const { list } = await this.#blob;
+		const paths: string[] = [];
+		let cursor: string | undefined;
+		do {
+			const page = await list({ ...this.#auth, prefix: 'boundaries/', cursor });
+			paths.push(...page.blobs.map((b) => b.pathname));
+			cursor = page.hasMore ? page.cursor : undefined;
+		} while (cursor);
+		return sortedIds(paths);
+	}
+
+	async putFile(path: string, bytes: Uint8Array) {
+		const { put } = await this.#blob;
+		await put(path, Buffer.from(bytes), {
+			...this.#auth,
+			access: 'private',
+			addRandomSuffix: false,
+			allowOverwrite: true,
+			contentType: 'application/octet-stream'
+		});
+	}
+
+	async readFile(path: string) {
+		const { get } = await this.#blob;
+		const res = await get(path, { ...this.#auth, access: 'private', useCache: false });
+		return res?.statusCode === 200
+			? new Uint8Array(await new Response(res.stream).arrayBuffer())
+			: null;
+	}
 }
 
 /** Local stand-in for Blob (BOUNDARY_STORE_DIR): files in a folder. For testing. */
@@ -119,7 +169,7 @@ class FsStore implements BoundaryStore {
 		}
 	}
 
-	async #write(path: string, data: string) {
+	async #write(path: string, data: string | Uint8Array) {
 		const file = this.#file(path);
 		await mkdir(dirname(file), { recursive: true });
 		await writeFile(file + '.tmp', data);
@@ -146,6 +196,30 @@ class FsStore implements BoundaryStore {
 
 	async deleteData(path: string) {
 		await rm(this.#file(path), { force: true });
+	}
+
+	async listLayers() {
+		const countries = await readdir(resolve(this.dir, 'boundaries')).catch(() => []);
+		const paths = await Promise.all(
+			countries.map(async (cc) =>
+				(await readdir(resolve(this.dir, 'boundaries', cc)).catch(() => [])).map(
+					(f) => `boundaries/${cc}/${f}`
+				)
+			)
+		);
+		return sortedIds(paths.flat());
+	}
+
+	async putFile(path: string, bytes: Uint8Array) {
+		await this.#write(path, bytes);
+	}
+
+	async readFile(path: string) {
+		try {
+			return new Uint8Array(await readFile(this.#file(path)));
+		} catch {
+			return null;
+		}
 	}
 }
 
