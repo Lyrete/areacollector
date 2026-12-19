@@ -86,11 +86,13 @@ jobs:
           BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
           # Forced: the requested layers (empty: all). Otherwise the ones the check found.
           LAYERS: ${{ inputs.force && inputs.layers || steps.check.outputs.layers }}
+          # Not forced: the script decides again (cheap: the diffs are in data/ from the check), so
+          # it can patch the stored boundaries instead of downloading whole extracts.
+          FORCE: ${{ inputs.force && '--force' || '' }}
         run: |
-          # --force: the check already decided (or was skipped on purpose).
           # shellcheck disable=SC2086
           docker run --rm \
             --user "$(id -u):$(id -g)" \
             -v "$PWD/data:/app/data" \
             -e BLOB_READ_WRITE_TOKEN \
-            areacollector-geofabrik $LAYERS --force --progress=ci --progress-interval=30
+            areacollector-geofabrik $LAYERS $FORCE --progress=ci --progress-interval=30

@@ -69,6 +69,8 @@ type Options = {
 };
 
 type Update = {
+	/** A new label for the current phase (keeps its timing and totals). */
+	label?: string;
 	done?: number;
 	total?: number;
 	detail?: string;
@@ -197,6 +199,7 @@ export function createProgress({
 		},
 
 		update(u: Update) {
+			if (u.label !== undefined && label !== null) label = u.label;
 			if (u.done !== undefined) done = u.done;
 			if (u.total !== undefined) total = u.total;
 			if (u.detail !== undefined) detail = u.detail;
