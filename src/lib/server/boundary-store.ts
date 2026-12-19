@@ -27,15 +27,16 @@ export type LayerStatus = {
 export interface BoundaryStore {
 	getStatus(id: string): Promise<LayerStatus | null>;
 	setStatus(id: string, status: LayerStatus): Promise<void>;
-	/** Stores a new data file for the layer and returns its path. */
-	putData(id: string, json: string): Promise<string>;
+	/** Stores the layer's data under its content hash and returns its path. */
+	putData(id: string, json: string, hash: string): Promise<string>;
 	/** The data at a path, or null if it doesn't exist. */
 	readData(path: string): Promise<ReadableStream<Uint8Array> | null>;
 	deleteData(path: string): Promise<void>;
 }
 
 const statusPath = (id: string) => `boundaries/${id.replace('-', '/')}.json`;
-const newDataPath = (id: string) => `boundaries/${id.replace('-', '/')}-${Date.now()}.geojson`;
+/** Named by content hash: identical data keeps its path (and its cached responses). */
+const dataPath = (id: string, hash: string) => `boundaries/${id.replace('-', '/')}-${hash}.geojson`;
 
 /**
  * Vercel Blob, private store: blobs have no public URL, so the app serves layer data itself
@@ -63,12 +64,13 @@ class BlobStore implements BoundaryStore {
 		});
 	}
 
-	async putData(id: string, json: string) {
+	async putData(id: string, json: string, hash: string) {
 		const { put } = await this.#blob;
-		// A new path per refresh, so cached responses for an old version never mix with new data.
-		const { pathname } = await put(newDataPath(id), json, {
+		// The path names the content hash, so a version's cached responses never see other data.
+		const { pathname } = await put(dataPath(id, hash), json, {
 			access: 'private',
 			addRandomSuffix: false,
+			allowOverwrite: true,
 			contentType: 'application/geo+json'
 		});
 		return pathname;
@@ -116,8 +118,8 @@ class FsStore implements BoundaryStore {
 		await this.#write(statusPath(id), JSON.stringify(status));
 	}
 
-	async putData(id: string, json: string) {
-		const path = newDataPath(id);
+	async putData(id: string, json: string, hash: string) {
+		const path = dataPath(id, hash);
 		await this.#write(path, json);
 		return path;
 	}

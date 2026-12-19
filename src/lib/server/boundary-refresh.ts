@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { waitUntil } from '@vercel/functions';
 import { DEFAULT_LAYERS, layerId } from '../config';
 import { fetchBoundaries } from './boundaries';
@@ -42,12 +43,17 @@ export async function refreshLayer(store: BoundaryStore, country: string, level:
 			throw new Error(
 				`${id} is ${(bytes / 1e6).toFixed(1)} MB, too large to serve (limit ${(MAX_LAYER_BYTES / 1e6).toFixed(1)} MB); it needs splitting or compression`
 			);
-		const dataPath = await store.putData(id, json);
+		// The version follows the content: an unchanged layer keeps its version, so clients
+		// don't re-match their tracks and cached responses stay valid.
+		const hash = createHash('sha256').update(json).digest('hex').slice(0, 12);
+		const version = `store-${hash}`;
+		const unchanged = version === keep.version && !!keep.dataPath;
+		const dataPath = unchanged ? keep.dataPath! : await store.putData(id, json, hash);
 		const refreshedAt = new Date().toISOString();
 		await store.setStatus(id, {
 			state: 'ready',
 			dataPath,
-			version: `store-${Date.parse(refreshedAt)}`,
+			version,
 			features: fc.features.length,
 			refreshedAt,
 			startedAt,
@@ -58,7 +64,9 @@ export async function refreshLayer(store: BoundaryStore, country: string, level:
 				.deleteData(keep.dataPath)
 				.catch((e) => console.warn(`[refresh ${id}] could not delete old data:`, e));
 		}
-		console.log(`[refresh ${id}] stored ${fc.features.length} features`);
+		console.log(
+			`[refresh ${id}] ${unchanged ? 'unchanged' : 'stored'} ${fc.features.length} features (${version})`
+		);
 	} catch (e) {
 		const error = e instanceof Error ? e.message : String(e);
 		console.error(`[refresh ${id}] failed:`, error);

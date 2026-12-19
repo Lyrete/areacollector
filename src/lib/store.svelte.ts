@@ -97,15 +97,23 @@ class CollectionStore {
 		this.#save();
 	}
 
-	/** Records a track's areas in one layer (e.g. after that layer loaded or changed). */
-	setLayerAreas(trackId: string, layerId: string, version: string, ids: string[]) {
-		const t = this.tracks.find((t) => t.id === trackId);
-		if (!t) return;
-		// Tracks saved before per-layer collecting keep their old ids until each layer has run.
-		const legacy = t.areas ? [] : t.boundaryIds;
-		t.areas = { ...t.areas, [layerId]: { version, ids } };
-		t.boundaryIds = [...new Set([...legacy, ...unionIds(t.areas)])];
-		this.#save();
+	/**
+	 * Records tracks' areas per layer (e.g. after layers loaded or changed), with one save:
+	 * saving serializes every track, so per-result saves get slow with many tracks.
+	 */
+	setLayerAreas(updates: { trackId: string; layerId: string; version: string; ids: string[] }[]) {
+		const byTrack = Map.groupBy(updates, (u) => u.trackId);
+		for (const t of this.tracks) {
+			const mine = byTrack.get(t.id);
+			if (!mine) continue;
+			// Tracks saved before per-layer collecting keep their old ids until each layer has run.
+			const legacy = t.areas ? [] : t.boundaryIds;
+			const areas = { ...t.areas };
+			for (const u of mine) areas[u.layerId] = { version: u.version, ids: u.ids };
+			t.areas = areas;
+			t.boundaryIds = [...new Set([...legacy, ...unionIds(areas)])];
+		}
+		if (updates.length) this.#save();
 	}
 
 	removeTrack(id: string) {

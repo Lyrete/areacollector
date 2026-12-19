@@ -21,17 +21,13 @@
 
 	onMount(() => {
 		// Each layer is indexed in the worker as it (re)loads; uploaded tracks are then collected
-		// against that layer only if they haven't been collected against this version yet.
+		// against it if they haven't been collected against this version yet. Layers that load
+		// together are handled in one pass: one worker request and one save for all tracks.
 		layers.onLoaded = (id, data, version) => {
 			collector.addLayer(id, data);
 			workerLayers[id] = version;
-			for (const t of collection.tracks) {
-				if (pendingLayers(t.areas, [{ id, version }]).length === 0) continue;
-				collector
-					.collect($state.snapshot(t.lines), [id])
-					.then((ids) => collection.setLayerAreas(t.id, id, version, ids[id] ?? []))
-					.catch((e) => console.warn(`Could not collect ${t.name} against ${id}`, e));
-			}
+			queuedLayers.add(id);
+			flushTimer ??= setTimeout(() => void recollect(), 0);
 		};
 		void layers.init();
 		let stopLive = () => {};
@@ -49,9 +45,45 @@
 		return () => {
 			stopLive();
 			layers.onLoaded = null;
+			clearTimeout(flushTimer);
 			collector.destroy();
 		};
 	});
+
+	/** Loaded layers waiting for `recollect` (plain bookkeeping, not reactive state). */
+	// eslint-disable-next-line svelte/prefer-svelte-reactivity
+	const queuedLayers = new Set<string>();
+	let flushTimer: ReturnType<typeof setTimeout> | undefined;
+
+	async function recollect() {
+		const layerRefs = [...queuedLayers].map((id) => ({ id, version: workerLayers[id] }));
+		queuedLayers.clear();
+		const results = await Promise.all(
+			collection.tracks.map(async (t) => {
+				const pending = pendingLayers(t.areas, layerRefs);
+				if (pending.length === 0) return [];
+				try {
+					const ids = await collector.collect(
+						$state.snapshot(t.lines),
+						pending.map((l) => l.id)
+					);
+					return pending.map((l) => ({
+						trackId: t.id,
+						layerId: l.id,
+						version: l.version,
+						ids: ids[l.id] ?? []
+					}));
+				} catch (e) {
+					console.warn(`Could not collect ${t.name}`, e);
+					return [];
+				}
+			})
+		);
+		collection.setLayerAreas(results.flat());
+		flushTimer = undefined;
+		// Layers that (re)loaded meanwhile.
+		if (queuedLayers.size) flushTimer = setTimeout(() => void recollect(), 0);
+	}
 
 	async function handleFiles(files: File[]) {
 		await Promise.all(files.map(processFile));
