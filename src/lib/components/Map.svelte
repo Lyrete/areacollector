@@ -16,7 +16,9 @@
 		Popup,
 		type GeoJSONSource,
 		type IControl,
-		type MapGeoJSONFeature
+		type LayerSpecification,
+		type MapGeoJSONFeature,
+		type StyleSpecification
 	} from 'maplibre-gl';
 	import 'maplibre-gl/dist/maplibre-gl.css';
 	import { bbox } from '@turf/turf';
@@ -29,7 +31,7 @@
 		boundaryLinePaint,
 		trackLinePaint
 	} from '#lib/map-style.ts';
-	import { theme } from '#lib/theme.svelte.ts';
+	import { theme, type ResolvedTheme } from '#lib/theme.svelte.ts';
 	import SettingsMenu from '#lib/components/SettingsMenu.svelte';
 
 	type VisibleLayer = { info: LayerInfo; data: BoundaryCollection };
@@ -92,6 +94,33 @@
 		}
 	}
 
+	/**
+	 * MapLibre's compass, shown only while the map is rotated or tilted: its arrow shows both, and
+	 * a click turns the map back to north-up and flat.
+	 */
+	class ResetViewControl implements IControl {
+		#compass = new NavigationControl({ showZoom: false, showCompass: true, visualizePitch: true });
+		#map?: Map;
+		#el?: HTMLElement;
+		#update = () => {
+			const m = this.#map!;
+			this.#el!.hidden = Math.abs(m.getBearing()) < 0.01 && Math.abs(m.getPitch()) < 0.01;
+		};
+		onAdd(m: Map) {
+			this.#map = m;
+			this.#el = this.#compass.onAdd(m);
+			this.#update();
+			m.on('rotate', this.#update);
+			m.on('pitch', this.#update);
+			return this.#el;
+		}
+		onRemove() {
+			this.#map?.off('rotate', this.#update);
+			this.#map?.off('pitch', this.#update);
+			this.#compass.onRemove();
+		}
+	}
+
 	/** The basemap the map was last given, so the theme effect only swaps on a real change. */
 	let basemapTheme = theme.resolved;
 
@@ -102,9 +131,11 @@
 			bounds,
 			fitBoundsOptions: { padding: padding() }
 		});
-		// Bottom corners stack later controls above earlier ones: settings ends up under zoom.
+		// Bottom corners stack later controls above earlier ones: settings ends up under zoom, and
+		// the reset-view button (when shown) above it.
 		m.addControl(new SettingsControl(), 'bottom-right');
 		m.addControl(new NavigationControl({ showCompass: false }), 'bottom-right');
+		m.addControl(new ResetViewControl(), 'bottom-right');
 
 		// Fires for the first style and after every basemap swap (which drops our layers).
 		m.on('style.load', () => setupStyle(m));
@@ -114,17 +145,68 @@
 		return () => m.remove();
 	});
 
-	/** Adds our sources and layers to a freshly loaded basemap; the effects below then fill them. */
-	function setupStyle(m: Map) {
-		const t = basemapTheme;
-		onMap.clear();
-		lit = [];
-		// Everything we draw goes above the basemap's roads, water etc. and under its labels, so place
-		// names stay readable. Some styles (e.g. OpenFreeMap dark) put a label layer early on, so take
-		// the first label after the last non-label layer rather than the first label overall.
-		const styleLayers = m.getStyle().layers;
+	/**
+	 * Where a basemap's labels start: everything we draw goes above its roads, water etc. and under
+	 * its labels, so place names stay readable. Some styles (e.g. OpenFreeMap dark) put a label layer
+	 * early on, so take the first label after the last non-label layer rather than the first overall.
+	 */
+	function labelStart(styleLayers: LayerSpecification[]) {
 		const lastBase = styleLayers.findLastIndex((l) => l.type !== 'symbol');
-		const firstSymbol = styleLayers.slice(lastBase + 1).find((l) => l.type === 'symbol')?.id;
+		return styleLayers.slice(lastBase + 1).find((l) => l.type === 'symbol')?.id;
+	}
+
+	const isOurSource = (id: string) =>
+		id === 'synced-tracks' || id === 'tracks' || id.startsWith('b:');
+
+	/** A layer of ours, with the paint of theme `t`. */
+	function themed(layer: LayerSpecification, t: ResolvedTheme): LayerSpecification {
+		const paint =
+			layer.id === 'synced-tracks-line'
+				? trackLinePaint(t, 'synced')
+				: layer.id === 'tracks-line'
+					? trackLinePaint(t, 'uploaded')
+					: layer.id.endsWith(':fill')
+						? boundaryFillPaint(t)
+						: boundaryLinePaint(t);
+		return { ...layer, paint } as LayerSpecification;
+	}
+
+	/**
+	 * The next basemap with our sources and layers carried over (sources as they are, layers in the
+	 * new theme's colours), so a theme switch only replaces the basemap: MapLibre diffs the styles,
+	 * keeping our sources (and their feature state) and just updating our paint.
+	 */
+	function withOurLayers(
+		prev: StyleSpecification | undefined,
+		next: StyleSpecification,
+		t: ResolvedTheme
+	): StyleSpecification {
+		if (!prev) return next;
+		const sources = { ...next.sources };
+		for (const [id, source] of Object.entries(prev.sources))
+			if (isOurSource(id)) sources[id] = source;
+		const ours = prev.layers
+			.filter((l) => 'source' in l && typeof l.source === 'string' && isOurSource(l.source))
+			.map((l) => themed(l, t));
+		// Uploaded tracks are drawn over the labels; the rest goes under them, as in setupStyle.
+		const top = ours.filter((l) => l.id === 'tracks-line');
+		const under = ours.filter((l) => l.id !== 'tracks-line');
+		const layers = [...next.layers];
+		const start = labelStart(layers);
+		const at = start ? layers.findIndex((l) => l.id === start) : layers.length;
+		layers.splice(at, 0, ...under);
+		return { ...next, sources, layers: [...layers, ...top] };
+	}
+
+	/** Bumped after a theme switch, so feature state is reapplied should MapLibre have reloaded. */
+	let styleRevision = $state(0);
+
+	/** Adds our sources and layers to the first basemap; the effects below then fill them. */
+	function setupStyle(m: Map) {
+		// Later basemaps arrive with our layers already in them (withOurLayers).
+		if (m.getSource('tracks')) return;
+		const t = basemapTheme;
+		const firstSymbol = labelStart(m.getStyle().layers);
 
 		m.addSource('synced-tracks', { type: 'geojson', data: EMPTY });
 		m.addLayer(
@@ -148,14 +230,19 @@
 		loaded = true;
 	}
 
-	// Theme → basemap. Our layers are re-added on style.load, with the new theme's colours.
+	// Theme → basemap. Only the basemap is replaced: our layers stay and change colour.
 	$effect(() => {
 		const t = theme.resolved;
 		const m = untrack(() => map);
 		if (!m || t === basemapTheme) return;
 		basemapTheme = t;
-		loaded = false;
-		m.setStyle(BASEMAPS[t], { diff: false });
+		m.setStyle(BASEMAPS[t], {
+			transformStyle: (prev, next) => {
+				// Once the new style is in place and drawn, check feature state (see styleRevision).
+				setTimeout(() => m.once('idle', () => styleRevision++));
+				return withOurLayers(prev, next, t);
+			}
+		});
 	});
 
 	function addBoundaryLayer(m: Map, id: string, data: BoundaryCollection) {
@@ -264,6 +351,7 @@
 	let lit: { source: string; id: string }[] = [];
 	$effect(() => {
 		const id = highlight.boundaryId;
+		void styleRevision;
 		if (!loaded || !map) return;
 		const m = map;
 		for (const f of lit) if (m.getSource(f.source)) m.setFeatureState(f, { hover: false });
@@ -278,6 +366,7 @@
 
 	// Collected ids → feature state, per visible layer
 	$effect(() => {
+		void styleRevision;
 		if (!loaded || !map) return;
 		const m = map;
 		const ids = new Set(Object.keys(collected));

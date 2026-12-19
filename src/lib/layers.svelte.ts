@@ -7,6 +7,14 @@ const STORAGE_KEY = 'areacollector:layers';
 /** A tab coming back after this long rechecks the catalogue. */
 const RECHECK_AFTER = 10 * 60 * 1000;
 
+/** A layer's country: ids are `<CC>-<level>`. */
+const countryOf = (id: string) => id.split('-')[0];
+
+/** At most one layer per country is shown: keeps the first of each country, in list order. */
+function onePerCountry(ids: string[]) {
+	return ids.filter((id, i) => ids.findIndex((e) => countryOf(e) === countryOf(id)) === i);
+}
+
 type Persisted = {
 	enabled: string[];
 	showSyncedTracks: boolean;
@@ -74,10 +82,12 @@ class LayerStore {
 		try {
 			const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? 'null') as Persisted | null;
 			if (saved) {
-				this.enabled = saved.enabled;
+				// Settings from before the one-per-country rule may have several: the earliest wins.
+				this.enabled = onePerCountry(saved.enabled);
 				this.showSyncedTracks = saved.showSyncedTracks;
 				this.showUploadedTracks = saved.showUploadedTracks;
 				this.seen = saved.seen ?? null;
+				if (this.enabled.length !== saved.enabled.length) this.#save();
 			}
 		} catch {
 			// ignore corrupt settings
@@ -119,7 +129,9 @@ class LayerStore {
 			const defaults = DEFAULT_LAYERS.map((l) => layerId(l.country, l.level)).filter((id) =>
 				ids.has(id)
 			);
-			this.enabled = defaults.length ? defaults : this.catalogue.slice(0, 1).map((l) => l.id);
+			this.enabled = onePerCountry(
+				defaults.length ? defaults : this.catalogue.slice(0, 1).map((l) => l.id)
+			);
 			this.#save();
 		}
 		await Promise.all(this.enabled.filter((id) => ids.has(id)).map((id) => this.#load(id)));
@@ -147,9 +159,10 @@ class LayerStore {
 		return this.enabled.includes(id);
 	}
 
+	/** Switches a layer on (replacing its country's other layer: one per country) or off. */
 	setEnabled(id: string, on: boolean) {
 		if (on && !this.enabled.includes(id)) {
-			this.enabled = [...this.enabled, id];
+			this.enabled = [...this.enabled.filter((e) => countryOf(e) !== countryOf(id)), id];
 			void this.#load(id);
 			this.#schedulePoll();
 		} else if (!on) {

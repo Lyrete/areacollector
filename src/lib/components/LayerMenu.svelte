@@ -137,6 +137,9 @@
 								/>
 							</Collapsible.Trigger>
 							<Collapsible.Content>
+								{#if countryLayers.length > 1}
+									<p class="pb-0.5 pl-7 text-xs text-muted-foreground">One at a time</p>
+								{/if}
 								{#each countryLayers as layer (layer.id)}
 									{@const count = countLabel(layer.id)}
 									<div class="flex items-center gap-2 py-1 pr-1 pl-7">
