@@ -58,6 +58,8 @@
 		"vite": "^8.4.4"
 	},
 	"dependencies": {
+		"@maplibre/geojson-vt": "7.1.1",
+		"@maplibre/vt-pbf": "4.3.5",
 		"@tmcw/togeojson": "^7.1.4",
 		"@turf/turf": "^7.5.1",
 		"@vercel/blob": "^2.9.0",

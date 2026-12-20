@@ -27,6 +27,16 @@ export type BoundaryProperties = {
 export type BoundaryFeature = Feature<Polygon | MultiPolygon, BoundaryProperties>;
 export type BoundaryCollection = FeatureCollection<Polygon | MultiPolygon, BoundaryProperties>;
 
+/** An area of a loaded layer, without its geometry: what the page needs besides the map. */
+export type LayerArea = { properties: BoundaryProperties; bbox: [number, number, number, number] };
+
+/**
+ * A loaded layer on the page. Its geometry goes straight to the map: `source` is the tile URL
+ * template of the layer's vector tiles (cut in the collect worker; see layer-tiles.ts), or the
+ * GeoJSON itself when it was decoded on the page.
+ */
+export type LayerData = { features: LayerArea[]; source: string | BoundaryCollection };
+
 /** A synced activity as served by /api/tracks (only activities with GPS). */
 export type RemoteActivity = {
 	id: string;

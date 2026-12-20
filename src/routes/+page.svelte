@@ -11,6 +11,9 @@
 	import { CONNECTORS_ENABLED } from '#lib/features.ts';
 	import { collection } from '#lib/store.svelte.ts';
 	import { parseTrackFile } from '#lib/tracks.ts';
+	import type { BoundaryCollection } from '#lib/types.ts';
+	import { parseTileUrl, TILE_PROTOCOL } from '#lib/layer-tiles.ts';
+	import { addProtocol, removeProtocol } from 'maplibre-gl';
 
 	let processing = $state<string[]>([]);
 	let errors = $state<string[]>([]);
@@ -23,8 +26,17 @@
 		// Each layer is indexed in the worker as it (re)loads; uploaded tracks are then collected
 		// against it if they haven't been collected against this version yet. Layers that load
 		// together are handled in one pass: one worker request and one save for all tracks.
-		layers.onLoaded = (id, data, version) => {
-			collector.addLayer(id, data);
+		// The collect worker fetches and decodes layers (off the main thread), indexing them as it goes.
+		layers.loader = (id, url) => collector.loadLayer(id, url);
+		// …and cuts the map's tiles from them.
+		addProtocol(TILE_PROTOCOL, async (params) => {
+			const t = parseTileUrl(params.url);
+			if (!t) throw new Error(`Bad tile URL ${params.url}`);
+			return { data: await collector.tile(t.layerId, t.z, t.x, t.y) };
+		});
+		layers.onLoaded = (id, data, version, viaLoader) => {
+			// Decoded on the page (no worker yet): the source is the GeoJSON itself.
+			if (!viaLoader) collector.addLayer(id, data.source as BoundaryCollection);
 			workerLayers[id] = version;
 			queuedLayers.add(id);
 			flushTimer ??= setTimeout(() => void recollect(), 0);
@@ -45,6 +57,8 @@
 		return () => {
 			stopLive();
 			layers.onLoaded = null;
+			layers.loader = null;
+			removeProtocol(TILE_PROTOCOL);
 			clearTimeout(flushTimer);
 			collector.destroy();
 		};

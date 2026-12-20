@@ -1,6 +1,6 @@
 import { boundariesUrl, DEFAULT_LAYERS, layerId } from './config';
-import { decodeBoundaries } from './boundary-format';
-import type { BoundaryCollection, LayerInfo } from './types';
+import { areasOf, fetchLayer } from './fetch-layer';
+import type { LayerData, LayerInfo } from './types';
 import type { CollectedEntry } from './store.svelte';
 
 const STORAGE_KEY = 'areacollector:layers';
@@ -36,7 +36,7 @@ class LayerStore {
 	catalogueError = $state<string | null>(null);
 	enabled = $state<string[]>([]);
 	/** Loaded boundary data by layer id (reassigned, not mutated, so it stays raw). */
-	data = $state.raw<Record<string, BoundaryCollection>>({});
+	data = $state.raw<Record<string, LayerData>>({});
 	loading = $state<Record<string, boolean>>({});
 	errors = $state<Record<string, string>>({});
 	showSyncedTracks = $state(true);
@@ -45,8 +45,14 @@ class LayerStore {
 	/** Layer ids already seen; null until first stored (then every current layer counts as seen). */
 	seen = $state<string[] | null>(null);
 
+	/**
+	 * Fetches and decodes a layer's data: the page sets the collect worker's, which does it off the
+	 * main thread (and indexes the layer). Until then, it's done here.
+	 */
+	loader: ((id: string, url: string) => Promise<LayerData>) | null = null;
 	/** Called whenever a layer's data has loaded or reloaded (e.g. to feed the collect worker). */
-	onLoaded: ((id: string, data: BoundaryCollection, version: string) => void) | null = null;
+	onLoaded: ((id: string, data: LayerData, version: string, viaLoader: boolean) => void) | null =
+		null;
 	/** Version of each layer's loaded data. */
 	#loadedVersions: Record<string, string> = {};
 
@@ -76,10 +82,18 @@ class LayerStore {
 	/** When the catalogue was last loaded (for rechecking when the tab comes back). */
 	#loadedAt = 0;
 
-	/** Layers added since the user last looked (dismissed the popup or opened the menu). */
+	/**
+	 * Layers added since the user last looked (dismissed the popup or opened the menu). Layers they
+	 * have switched on aren't new, whatever `seen` says (e.g. a layer missing from the catalogue
+	 * when it was first stored).
+	 */
 	newLayers = $derived.by(() => {
 		const seen = this.seen;
-		return seen ? this.catalogue.filter((l) => !seen.includes(l.id)) : [];
+		return seen
+			? this.catalogue.filter(
+					(l) => !seen.includes(l.id) && !this.enabled.includes(l.id) && !this.data[l.id]
+				)
+			: [];
 	});
 
 	constructor() {
@@ -155,7 +169,11 @@ class LayerStore {
 
 	/** Marks every current layer as seen. Ids of layers that disappeared stay, so they don't come back as new. */
 	markSeen() {
-		const seen = new Set([...(this.seen ?? []), ...this.catalogue.map((l) => l.id)]);
+		const seen = new Set([
+			...(this.seen ?? []),
+			...this.catalogue.map((l) => l.id),
+			...this.enabled
+		]);
 		if (this.seen && seen.size === this.seen.length) return;
 		this.seen = [...seen].sort();
 		this.#save();
@@ -215,23 +233,17 @@ class LayerStore {
 		this.loading[id] = true;
 		delete this.errors[id];
 		try {
-			const url = boundariesUrl(info.country, info.level, info.version);
-			const get = async (cache: RequestCache) => {
-				const res = await fetch(url, { cache });
-				if (!res.ok)
-					throw Object.assign(new Error(`${res.status} ${await res.text()}`), { http: true });
-				return decodeBoundaries(await res.json());
-			};
-			// A versioned URL is cached for a year (immutable), so a bad copy (e.g. one fetched while
-			// a deployment was changing the format) would stick: if it doesn't parse, fetch it once
-			// more past the browser's cache, which also replaces the cached copy.
-			const fc = await get('default').catch((e) => {
-				if ((e as { http?: boolean }).http) throw e;
-				return get('reload');
-			});
+			const url = new URL(
+				boundariesUrl(info.country, info.level, info.version),
+				location.href
+			).toString();
+			const loader = this.loader;
+			const fc: LayerData = loader
+				? await loader(id, url)
+				: await fetchLayer(url).then((g) => ({ features: areasOf(g), source: g }));
 			this.data = { ...this.data, [id]: fc };
 			this.#loadedVersions[id] = info.version;
-			this.onLoaded?.(id, fc, info.version);
+			this.onLoaded?.(id, fc, info.version, !!loader);
 		} catch (e) {
 			this.errors[id] = e instanceof Error ? e.message : String(e);
 		} finally {

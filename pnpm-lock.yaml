@@ -189,6 +189,12 @@ importers:
 
   .:
     dependencies:
+      '@maplibre/geojson-vt':
+        specifier: 7.1.1
+        version: 7.1.1
+      '@maplibre/vt-pbf':
+        specifier: 4.3.5
+        version: 4.3.5
       '@tmcw/togeojson':
         specifier: ^7.1.4
         version: 7.1.4

@@ -158,7 +158,8 @@
 												<Badge variant="outline" class="ml-1 h-4 px-1 text-[10px]">New</Badge>
 											{/if}
 										</Label>
-										{#if layers.loading[layer.id]}
+										<!-- A reload of shown data is silent: the spinner is for a first load. -->
+										{#if layers.loading[layer.id] && !layers.data[layer.id]}
 											<LoaderIcon class="size-3.5 animate-spin text-muted-foreground" />
 										{:else if layers.waiting.some((w) => w.id === layer.id)}
 											<LoaderIcon

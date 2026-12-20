@@ -22,7 +22,8 @@
 	} from 'maplibre-gl';
 	import 'maplibre-gl/dist/maplibre-gl.css';
 	import { bbox } from '@turf/turf';
-	import type { BoundaryCollection, LayerInfo, TrackCollection } from '#lib/types.ts';
+	import type { LayerData, LayerInfo, TrackCollection } from '#lib/types.ts';
+	import { TILE_LAYER, TILE_MAX_ZOOM } from '#lib/layer-tiles.ts';
 	import { visits, type CollectedEntry, type StoredTrack } from '#lib/store.svelte.ts';
 	import { highlight } from '#lib/highlight.svelte.ts';
 	import {
@@ -35,7 +36,7 @@
 	import { format } from '#lib/format.svelte.ts';
 	import SettingsMenu from '#lib/components/SettingsMenu.svelte';
 
-	type VisibleLayer = { info: LayerInfo; data: BoundaryCollection };
+	type VisibleLayer = { info: LayerInfo; data: LayerData };
 
 	type Props = {
 		/** Boundary layers to draw (enabled and loaded). */
@@ -71,7 +72,20 @@
 	/** Boundary layers currently on the map, with the data object they were added with. */
 	// Bookkeeping for imperative map calls only; it must not be reactive.
 	// eslint-disable-next-line svelte/prefer-svelte-reactivity
-	const onMap = new globalThis.Map<string, BoundaryCollection>();
+	const onMap = new globalThis.Map<string, LayerData>();
+	/**
+	 * Per map source, the areas marked collected in its feature state. Only those are marked (a
+	 * missing state reads as not collected): a big layer has tens of thousands of areas, and state
+	 * for each one is sent to MapLibre's workers.
+	 */
+	// eslint-disable-next-line svelte/prefer-svelte-reactivity
+	const marked = new globalThis.Map<string, Set<string>>();
+	let markedRevision = -1;
+	/** Sources of tiled layers: their feature state needs the tile layer's name. */
+	// eslint-disable-next-line svelte/prefer-svelte-reactivity
+	const tiledSources = new Set<string>();
+	const stateRef = (source: string, id: string) =>
+		tiledSources.has(source) ? { source, sourceLayer: TILE_LAYER, id } : { source, id };
 
 	/** Keep fitted content clear of the sidebar overlay on wide screens. */
 	const padding = () =>
@@ -246,14 +260,25 @@
 		});
 	});
 
-	function addBoundaryLayer(m: Map, id: string, data: BoundaryCollection) {
-		m.addSource(sourceId(id), { type: 'geojson', data, promoteId: 'id' });
+	function addBoundaryLayer(m: Map, id: string, data: LayerData) {
+		marked.delete(sourceId(id)); // a new source starts without feature state
+		const tiled = typeof data.source === 'string';
+		if (tiled) tiledSources.add(sourceId(id));
+		else tiledSources.delete(sourceId(id));
+		m.addSource(
+			sourceId(id),
+			typeof data.source === 'string'
+				? { type: 'vector', tiles: [data.source], maxzoom: TILE_MAX_ZOOM, promoteId: 'id' }
+				: { type: 'geojson', data: data.source, promoteId: 'id' }
+		);
+		const sourceLayer = tiled ? { 'source-layer': TILE_LAYER } : {};
 		// Boundaries sit below the track lines (and so below the labels too).
 		m.addLayer(
 			{
 				id: fillId(id),
 				type: 'fill',
 				source: sourceId(id),
+				...sourceLayer,
 				paint: boundaryFillPaint(basemapTheme)
 			},
 			'synced-tracks-line'
@@ -263,6 +288,7 @@
 				id: lineId(id),
 				type: 'line',
 				source: sourceId(id),
+				...sourceLayer,
 				paint: boundaryLinePaint(basemapTheme)
 			},
 			'synced-tracks-line'
@@ -335,7 +361,22 @@
 		const m = map;
 		const wanted = new globalThis.Map(layers.map((l) => [l.info.id, l.data]));
 		for (const [id, data] of onMap) {
-			if (wanted.get(id) !== data) {
+			const next = wanted.get(id);
+			if (next === data) continue;
+			if (next) {
+				// New data for a shown layer (e.g. an update): swap it in place. Feature state
+				// (collected, hover) stays, so the layer doesn't flash. Tiles (same URL) are fetched
+				// again, each replacing the old one once it's in.
+				const tiled = tiledSources.has(sourceId(id));
+				if (typeof next.source === 'string' && tiled) m.refreshTiles(sourceId(id));
+				else if (typeof next.source !== 'string' && !tiled)
+					(m.getSource(sourceId(id)) as GeoJSONSource).setData(next.source);
+				else {
+					removeBoundaryLayer(m, id);
+					addBoundaryLayer(m, id, next);
+				}
+				onMap.set(id, next);
+			} else {
 				removeBoundaryLayer(m, id);
 				onMap.delete(id);
 			}
@@ -355,14 +396,15 @@
 		void styleRevision;
 		if (!loaded || !map) return;
 		const m = map;
-		for (const f of lit) if (m.getSource(f.source)) m.setFeatureState(f, { hover: false });
+		for (const f of lit)
+			if (m.getSource(f.source)) m.setFeatureState(stateRef(f.source, f.id), { hover: false });
 		lit = id
 			? layers
 					.filter((l) => l.data.features.some((f) => f.properties.id === id))
 					.map((l) => ({ source: sourceId(l.info.id), id }))
 					.filter((f) => m.getSource(f.source))
 			: [];
-		for (const f of lit) m.setFeatureState(f, { hover: true });
+		for (const f of lit) m.setFeatureState(stateRef(f.source, f.id), { hover: true });
 	});
 
 	// Collected ids → feature state, per visible layer
@@ -370,15 +412,21 @@
 		void styleRevision;
 		if (!loaded || !map) return;
 		const m = map;
-		const ids = new Set(Object.keys(collected));
+		// A new basemap style may come without our feature state: mark everything again.
+		if (markedRevision !== styleRevision) marked.clear();
+		markedRevision = styleRevision;
 		for (const { info, data } of layers) {
-			if (!m.getSource(sourceId(info.id))) continue;
-			for (const f of data.features) {
-				m.setFeatureState(
-					{ source: sourceId(info.id), id: f.properties.id },
-					{ collected: ids.has(f.properties.id) }
-				);
-			}
+			const source = sourceId(info.id);
+			if (!m.getSource(source)) continue;
+			const was = marked.get(source) ?? new Set<string>();
+			// eslint-disable-next-line svelte/prefer-svelte-reactivity
+			const now = new Set<string>();
+			for (const f of data.features) if (collected[f.properties.id]) now.add(f.properties.id);
+			for (const id of now)
+				if (!was.has(id)) m.setFeatureState(stateRef(source, id), { collected: true });
+			for (const id of was)
+				if (!now.has(id)) m.setFeatureState(stateRef(source, id), { collected: false });
+			marked.set(source, now);
 		}
 	});
 
@@ -412,12 +460,17 @@
 	/** Zooms the map to a boundary or a track. */
 	export function focus(target: { boundaryId: string } | { trackId: string }) {
 		if (!map) return;
-		const feature =
-			'boundaryId' in target
-				? layers.flatMap((l) => l.data.features).find((f) => f.properties.id === target.boundaryId)
-				: tracks.find((t) => t.id === target.trackId)?.lines;
-		if (!feature) return;
-		const [w, s, e, n] = bbox(feature);
+		let box: number[] | undefined;
+		if ('boundaryId' in target) {
+			box = layers
+				.flatMap((l) => l.data.features)
+				.find((f) => f.properties.id === target.boundaryId)?.bbox;
+		} else {
+			const lines = tracks.find((t) => t.id === target.trackId)?.lines;
+			box = lines && bbox(lines);
+		}
+		if (!box) return;
+		const [w, s, e, n] = box;
 		map.fitBounds(new LngLatBounds([w, s], [e, n]), { padding: padding(), maxZoom: 12 });
 	}
 </script>
