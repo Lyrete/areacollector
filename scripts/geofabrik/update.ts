@@ -10,6 +10,7 @@ import { downloadAll, extractFile, isCached } from './regions';
 import { parseTargets } from './targets';
 import { type Decision, decide, type Plan } from './updates';
 import { filterRegion, regionReady } from './split';
+import { dropDecision } from './decisions';
 
 export async function runUpdate() {
 	// 1. Which countries need a rebuild. A failed check counts as one (the rebuild reports the problem).
@@ -116,6 +117,7 @@ export async function runUpdate() {
 		if (failedDownload(plan.source)) continue;
 		try {
 			await build(plan);
+			await dropDecision(plan.country);
 			built++;
 		} catch (e) {
 			failed(plan.country, e);

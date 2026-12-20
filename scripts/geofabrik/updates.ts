@@ -12,6 +12,7 @@ import { CACHE_DIR, describe, flags, input, MAX_DIFFS, progress, step, openStore
 import { fetchText, geofabrik } from './http';
 import { type Extract, extractFor, md5Of, readState } from './regions';
 import { locateRegions, regionItems, type RegionItem, repairFromRegions } from './split';
+import { saveDecision, savedDecision } from './decisions';
 import { readBackup, unusable } from './backups';
 import {
 	atLevels,
@@ -54,6 +55,21 @@ export type Decision = {
 	plan?: Plan;
 	/** Soft-deleted levels to restore instead (when nothing needs a rebuild). */
 	restore?: Restore[];
+	/** A check's patch that still needs objects from these regions (the build adds them). */
+	pending?: PendingRepair;
+};
+
+/** What a build needs to finish a check's patch with objects from the regions (see resumeRepair). */
+export type PendingRepair = {
+	patched: string;
+	gaps: string[];
+	/** Gaps the stored boundaries had already (boundaries cut off at the edge): not ours to fill. */
+	before: string[];
+	regions: string[];
+	from: number;
+	current: number;
+	/** The reason, up to the patch. */
+	why: string;
 };
 
 /** Path of daily diff `seq` under the updates URL: 5005 → 000/005/005.osc.gz. */
@@ -103,7 +119,7 @@ export async function patchBasis(
 	current: number
 ): Promise<
 	| { pbf: string; from: number; added?: { regions: string[]; objects: number } }
-	| { from: number; needsRegions: string[] }
+	| { from: number; needsRegions: string[]; patched: string; gaps: string[]; before: string[] }
 	| { fallback: string }
 > {
 	const from = await sequenceOf(basis);
@@ -153,7 +169,8 @@ export async function patchBasis(
 	if (!regions.length) return { fallback: `${lacking}, and they couldn't be placed in a region` };
 	const names = regions.map((r) => r.id);
 	// A check only says which; the build's own check downloads them.
-	if (flags.has('--check')) return { from, needsRegions: names };
+	if (flags.has('--check'))
+		return { from, needsRegions: names, patched, gaps, before: [...before] };
 	const repaired = resolve(work, 'repaired.osm.pbf');
 	try {
 		const objects = await repairFromRegions(country, regions, patched, gaps, repaired, current);
@@ -236,7 +253,24 @@ export async function boundaryChanges(
 	return { changed: ids.length, tagged, ...counts };
 }
 
-/** Whether the country's layers need a rebuild, and why. */
+/** A full download's source: the country's extract, or its sub-regions (see split.ts). */
+async function fullSource(extract: Extract | null): Promise<Plan['source']> {
+	if (extract?.regions.length)
+		return {
+			kind: 'regions',
+			items: await regionItems(extract.regions),
+			...(extract.updates ? await readState(extract) : {})
+		};
+	const md5 = input
+		? await md5Of(input)
+		: (await step('Geofabrik', fetchText(`${extract!.pbf}.md5`))).trim().split(/\s+/)[0];
+	return { kind: 'extract', region: extract?.pbf ?? '', md5 };
+}
+
+/**
+ * Whether the country's layers need a rebuild, and why. A decision a run made on the same state
+ * (normally the workflow's --check, just before) is reused, with its patched boundaries.
+ */
 export async function decide(country: string, levels: number[]): Promise<Decision> {
 	const store = openStore();
 	progress.phase(`Checking ${country} for updates`);
@@ -247,16 +281,126 @@ export async function decide(country: string, levels: number[]): Promise<Decisio
 			Promise.all(levels.map(async (l) => [l, await store.getStatus(layerId(country, l))] as const))
 		)
 	);
-	// Soft-deleted levels (no live status): a usable backup stands in for their last build. It is
-	// restored if nothing changed since, and removed when the level is rebuilt.
 	const backups = new Map<number, LayerStatus>();
-	const usableBackups = new Map<number, LayerStatus>();
 	for (const level of levels) {
 		if (previous.get(level)) continue;
+		const backup = await step('Blob store', readBackup(store, layerId(country, level)));
+		if (backup) backups.set(level, backup);
+	}
+	if (flags.has('--force')) return decideFresh(country, levels, extract, previous, backups);
+
+	const fingerprint = await fingerprintOf(levels, extract, previous, backups);
+	const saved = await savedDecision(country, fingerprint);
+	if (saved) {
+		const at = `${saved.savedAt.slice(11, 16)} UTC`;
+		if (saved.decision.pending) return resumeRepair(country, levels, extract!, saved.decision, at);
+		progress.end(`rebuild (as decided at ${at}): ${saved.decision.reason}`);
+		return saved.decision;
+	}
+	const decision = await decideFresh(country, levels, extract, previous, backups);
+	if (decision.rebuild && (decision.plan || decision.pending))
+		await saveDecision(country, fingerprint, decision);
+	return decision;
+}
+
+/** What a decision depends on: a saved one is reused only while all of it is the same. */
+async function fingerprintOf(
+	levels: number[],
+	extract: Extract | null,
+	previous: Map<number, LayerStatus | null>,
+	backups: Map<number, LayerStatus>
+) {
+	return JSON.stringify({
+		levels: [...levels].sort((a, b) => a - b),
+		flags: ['--full', '--reprocess'].filter((f) => flags.has(f)),
+		input: input ? await md5Of(input) : null,
+		layers: levels.map((l) => {
+			const s = previous.get(l);
+			return [
+				l,
+				s && [s.version, s.sourceSequence, s.checkedSequence, s.processing],
+				backups.get(l)?.deletedAt ?? null
+			];
+		}),
+		current: extract?.updates ? (await readState(extract)).sequence : null
+	});
+}
+
+/** A saved check that still needs objects from regions: get them, then build from the patch. */
+async function resumeRepair(
+	country: string,
+	levels: number[],
+	extract: Extract,
+	decision: Decision,
+	at: string
+): Promise<Decision> {
+	const p = decision.pending!;
+	// Another check: report it again (the build does the downloading).
+	if (flags.has('--check')) {
+		progress.end(`rebuild (as decided at ${at}): ${decision.reason}`);
+		return decision;
+	}
+	const previous = decision.plan?.previous ?? new Map();
+	const backups = decision.plan?.backups ?? new Map();
+	progress.end(`using the decision made at ${at}: ${p.why}`);
+	const regions = extract.regions.filter((r) => p.regions.includes(r.id));
+	const work = resolve(CACHE_DIR, 'patch', country);
+	await mkdir(work, { recursive: true });
+	const repaired = resolve(work, 'repaired.osm.pbf');
+	let fallback: string | undefined;
+	try {
+		const objects = await repairFromRegions(
+			country,
+			regions,
+			p.patched,
+			p.gaps,
+			repaired,
+			p.current
+		);
+		const left = await missingGeometry(
+			await atLevels(repaired, resolve(work, 'repaired-levels.osm.pbf'), levels)
+		);
+		if (![...left].some((id) => !p.before.includes(id))) {
+			const reason = `${p.why} (${patchedWith({ from: p.from, added: { regions: p.regions, objects } }, p.current)})`;
+			progress.end(`rebuild: ${reason}`);
+			const source = { kind: 'patch' as const, pbf: repaired, sequence: p.current };
+			return {
+				country,
+				levels,
+				rebuild: true,
+				reason,
+				plan: { country, levels, source, previous, backups }
+			};
+		}
+		fallback = `not all the objects the changes use are in ${p.regions.join(', ')}`;
+	} catch (e) {
+		fallback = `taking the objects the changes use from ${p.regions.join(', ')} failed: ${describe(e)}`;
+	}
+	const reason = `${p.why} (full download: ${fallback})`;
+	const source = await fullSource(extract);
+	progress.end(`rebuild: ${reason}`);
+	return {
+		country,
+		levels,
+		rebuild: true,
+		reason,
+		plan: { country, levels, source, previous, backups }
+	};
+}
+
+async function decideFresh(
+	country: string,
+	levels: number[],
+	extract: Extract | null,
+	previous: Map<number, LayerStatus | null>,
+	backups: Map<number, LayerStatus>
+): Promise<Decision> {
+	const store = openStore();
+	// Soft-deleted levels (no live status): a usable backup stands in for their last build. It is
+	// restored if nothing changed since, and removed when the level is rebuilt.
+	const usableBackups = new Map<number, LayerStatus>();
+	for (const [level, backup] of backups) {
 		const id = layerId(country, level);
-		const backup = await step('Blob store', readBackup(store, id));
-		if (!backup) continue;
-		backups.set(level, backup);
 		const why = await step('Blob store', unusable(store, backup));
 		if (why)
 			progress.log(
@@ -271,13 +415,7 @@ export async function decide(country: string, levels: number[]): Promise<Decisio
 			: (await step('Geofabrik', fetchText(`${extract!.pbf}.md5`))).trim().split(/\s+/)[0];
 	const rebuild = async (reason: string): Promise<Decision> => {
 		// A split country: its sub-regions, as of the country's latest diff.
-		const source: Plan['source'] = extract?.regions.length
-			? {
-					kind: 'regions',
-					items: await regionItems(extract.regions),
-					...(extract.updates ? await readState(extract) : {})
-				}
-			: { kind: 'extract', region: extract?.pbf ?? '', md5: await md5() };
+		const source = await fullSource(extract);
 		if (source.kind === 'regions') reason += ` (${source.items.length} regions)`;
 		progress.end(`rebuild: ${reason}`);
 		const plan = { country, levels, source, previous, backups };
@@ -297,9 +435,29 @@ export async function decide(country: string, levels: number[]): Promise<Decisio
 	};
 
 	/** A rebuild only reported (--check): the build's own check makes the plan. */
-	const planless = (reason: string): Decision => {
+	const planless = (
+		why: string,
+		reason: string,
+		patch: {
+			from: number;
+			needsRegions: string[];
+			patched: string;
+			gaps: string[];
+			before: string[];
+		},
+		current: number
+	): Decision => {
 		progress.end(`rebuild: ${reason}`);
-		return { country, levels, rebuild: true, reason };
+		const pending = { why, regions: patch.needsRegions, current, ...patch };
+		// The build resumes from here: no plan of its own, but the levels' statuses for storing.
+		const plan = {
+			country,
+			levels,
+			source: { kind: 'patch' as const, pbf: '', sequence: current },
+			previous,
+			backups
+		};
+		return { country, levels, rebuild: true, reason, pending, plan };
 	};
 	const needing = (regions: string[]) =>
 		`, plus the objects they lack from ${regions.join(', ')} (downloaded by the build)`;
@@ -326,7 +484,13 @@ export async function decide(country: string, levels: number[]): Promise<Decisio
 			const patch = await patchBasis(country, extract!, basis, levels, current);
 			if ('fallback' in patch) return full(patch.fallback);
 			reason = `${why}: from the stored boundaries, ${patchedWith(patch, current)}`;
-			if ('needsRegions' in patch) return planless(`${reason}${needing(patch.needsRegions)}`);
+			if ('needsRegions' in patch)
+				return planless(
+					`${why}: from the stored boundaries`,
+					`${reason}${needing(patch.needsRegions)}`,
+					patch,
+					current
+				);
 			source = { kind: 'patch', pbf: patch.pbf, sequence: current };
 		}
 		progress.end(`rebuild: ${reason}`);
@@ -383,7 +547,8 @@ export async function decide(country: string, levels: number[]): Promise<Decisio
 		const patch = await patchBasis(country, extract!, basis, levels, current);
 		if ('fallback' in patch) return rebuild(`${why} (full download: ${patch.fallback})`);
 		const reason = `${why} (${patchedWith(patch, current)})`;
-		if ('needsRegions' in patch) return planless(`${reason}${needing(patch.needsRegions)}`);
+		if ('needsRegions' in patch)
+			return planless(why, `${reason}${needing(patch.needsRegions)}`, patch, current);
 		progress.end(`rebuild: ${reason}`);
 		const source = { kind: 'patch' as const, pbf: patch.pbf, sequence: current };
 		const plan = { country, levels, source, previous, backups };
