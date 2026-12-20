@@ -2,7 +2,8 @@
  * Tiny progress reporter for long-running CLI scripts (no dependencies).
  *
  * Modes:
- *  - bar: one line redrawn in place (interactive terminals)
+ *  - bar: one line redrawn in place (interactive terminals), with optional rows under it (e.g. one
+ *    per download in progress)
  *  - ci:  a plain status line at regular intervals, never redrawn (CI logs, pipes)
  *
  * Flags (parsed by parseProgressArgs): --progress=auto|bar|ci, --progress-interval=<seconds>
@@ -76,7 +77,11 @@ type Update = {
 	detail?: string;
 	/** Format done/total as data sizes. */
 	unit?: 'bytes';
+	/** Lines under the phase's line, each with its own bar (bar mode only; CI ignores them). */
+	rows?: Row[];
 };
+
+export type Row = { label: string; done?: number; total?: number };
 
 const SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 const BAR_REFRESH_MS = 100;
@@ -101,7 +106,9 @@ export function createProgress({
 	let lastRender = 0;
 	let spin = 0;
 	let timer: ReturnType<typeof setInterval> | undefined;
-	let lineVisible = false;
+	/** Lines of the block on screen (the phase line and its rows), for redrawing in place. */
+	let drawn = 0;
+	let rows: Row[] = [];
 
 	function eta(): string | null {
 		if (total === undefined || done === undefined || !rateStart || updates < 3) return null;
@@ -130,14 +137,50 @@ export function createProgress({
 
 	function barLine(): string {
 		let head = `${SPINNER[spin % SPINNER.length]} ${label}`;
+		const status = statusParts().join(' · ');
 		if (total !== undefined && done !== undefined) {
-			const width = 20;
-			const filled = total ? Math.round((Math.min(done, total) / total) * width) : width;
-			head += `  [${'█'.repeat(filled)}${'░'.repeat(width - filled)}]`;
+			// As wide as fits next to the text (up to 20), so the amounts and time left stay visible;
+			// left out when under 6.
+			const width = Math.min(20, columns() - 1 - head.length - status.length - 5);
+			if (width >= 6) {
+				const filled = total ? Math.round((Math.min(done, total) / total) * width) : width;
+				head += `  [${'█'.repeat(filled)}${'░'.repeat(width - filled)}]`;
+			}
 		}
-		const line = `${head} ${statusParts().join(' · ')}`;
-		const cols = stream.columns || 100;
-		return line.length > cols - 1 ? line.slice(0, cols - 2) + '…' : line;
+		return fit(`${head} ${status}`);
+	}
+
+	function columns() {
+		return stream.columns || Number(process.env.COLUMNS) || 80;
+	}
+
+	/** Cuts a line to the terminal's width: a wrapped line would break redrawing in place. */
+	function fit(line: string) {
+		const cols = columns();
+		return line.length > cols - 1 ? line.slice(0, Math.max(0, cols - 2)) + '…' : line;
+	}
+
+	function rowLine(row: Row, nameWidth: number): string {
+		const name =
+			row.label.length > nameWidth
+				? row.label.slice(0, nameWidth - 1) + '…'
+				: row.label.padEnd(nameWidth);
+		const fmt = (n: number) => (unit === 'bytes' ? formatBytes(n) : String(n));
+		if (row.total === undefined || row.done === undefined)
+			return fit(`  ${name}  ${row.done === undefined ? '' : fmt(row.done)}`);
+		const width = 12;
+		const filled = row.total
+			? Math.round((Math.min(row.done, row.total) / row.total) * width)
+			: width;
+		const pct = row.total ? Math.floor((row.done / row.total) * 100) : 100;
+		return fit(
+			`  ${name}  [${'█'.repeat(filled)}${'░'.repeat(width - filled)}] ${fmt(row.done)}/${fmt(row.total)} ${pct}%`
+		);
+	}
+
+	function block(): string[] {
+		const nameWidth = Math.min(24, Math.max(0, ...rows.map((r) => r.label.length)));
+		return [barLine(), ...rows.map((r) => rowLine(r, nameWidth))];
 	}
 
 	function render(force = false) {
@@ -145,8 +188,11 @@ export function createProgress({
 		const now = Date.now();
 		if (resolved === 'bar') {
 			if (!force && now - lastRender < BAR_REFRESH_MS) return;
-			stream.write(`\r\x1b[K${barLine()}`);
-			lineVisible = true;
+			const lines = block();
+			// Back to the block's first line, clear down, and draw it again. The cursor stays at the
+			// end of the last line, so drawing nothing more leaves no empty line.
+			stream.write(`${up()}\r\x1b[J${lines.join('\n')}`);
+			drawn = lines.length;
 		} else {
 			if (!force && now - lastRender < intervalMs) return;
 			stream.write(`[${name}] ${label}… ${statusParts().join(' · ')}\n`);
@@ -154,10 +200,15 @@ export function createProgress({
 		lastRender = now;
 	}
 
+	/** Moves the cursor from the block's last line back to its first. */
+	function up() {
+		return drawn > 1 ? `\x1b[${drawn - 1}A` : '';
+	}
+
 	function clearLine() {
-		if (resolved === 'bar' && lineVisible) {
-			stream.write('\r\x1b[K');
-			lineVisible = false;
+		if (resolved === 'bar' && drawn) {
+			stream.write(`${up()}\r\x1b[J`);
+			drawn = 0;
 		}
 	}
 
@@ -179,6 +230,7 @@ export function createProgress({
 			total = init.total;
 			detail = init.detail;
 			unit = init.unit;
+			rows = init.rows ?? [];
 			updates = 0;
 			rateStart = null;
 			if (resolved === 'ci') {
@@ -204,6 +256,7 @@ export function createProgress({
 			if (u.total !== undefined) total = u.total;
 			if (u.detail !== undefined) detail = u.detail;
 			if (u.unit !== undefined) unit = u.unit;
+			if (u.rows !== undefined) rows = u.rows;
 			if (done !== undefined) {
 				updates++;
 				rateStart ??= { t: Date.now(), done };
@@ -227,6 +280,7 @@ export function createProgress({
 			const line = `✓ ${label} · ${formatDuration(Date.now() - phaseStart)}${msg ? ` · ${msg}` : ''}`;
 			stream.write(resolved === 'ci' ? `[${name}] ${line}\n` : `${line}\n`);
 			label = null;
+			rows = [];
 		},
 
 		/** Stops any timer and clears the bar (e.g. before exiting on an error). */
@@ -234,6 +288,7 @@ export function createProgress({
 			stopTimer();
 			clearLine();
 			label = null;
+			rows = [];
 		}
 	};
 }

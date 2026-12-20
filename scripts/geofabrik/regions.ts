@@ -165,7 +165,8 @@ export async function sizeOf(region: string) {
 }
 
 /**
- * Downloads the extracts at most `jobs` at a time, with one combined progress line.
+ * Downloads the extracts at most `jobs` at a time, with a combined progress line (and, in a
+ * terminal, a line per download in progress).
  * Returns the error per region that failed.
  */
 export async function downloadAll(
@@ -179,46 +180,56 @@ export async function downloadAll(
 	const total = sizes.every((n) => n !== undefined)
 		? sizes.reduce((a: number, n) => a + n!, 0)
 		: undefined;
-	const names = items.map((i) => extractName(i.region)).join(', ');
-	progress.phase(`Downloading ${names}`, { done: 0, total, unit: 'bytes' });
+	const what = items.length === 1 ? extractName(items[0].region) : `${items.length} extracts`;
+	const label = `Downloading ${what}`;
+	progress.phase(label, { done: 0, total, unit: 'bytes' });
 	const started = Date.now();
-	const active = new Set<string>();
-	// Queued and active extracts: the label drops each one as it finishes.
-	const remaining = items.map((i) => extractName(i.region));
+	// Bytes so far per download in progress, in the order they started.
+	const active = new Map<string, { got: number; size?: number }>();
+	let queued = items.length;
 	let done = 0;
 	const report = () => {
 		const sec = (Date.now() - started) / 1000;
-		const speed = sec >= 1 ? ` · ${formatBytes(Math.round(done / sec))}/s` : '';
-		const label = remaining.length ? `Downloading ${remaining.join(', ')}` : 'Downloading';
-		progress.update({ label, done, detail: `${active.size} active${speed}` });
+		const parts = [`${active.size} active`];
+		if (queued) parts.push(`${queued} queued`);
+		if (sec >= 1) parts.push(`${formatBytes(Math.round(done / sec))}/s`);
+		// CI shows no rows: name the downloads in its line instead (at most --jobs of them).
+		if (progress.mode === 'ci' && active.size)
+			parts.push(`active: ${[...active.keys()].join(', ')}`);
+		progress.update({
+			done,
+			detail: parts.join(' · '),
+			rows: [...active].map(([name, a]) => ({ label: name, done: a.got, total: a.size }))
+		});
 	};
 	const queue = [...items];
 	await Promise.all(
 		Array.from({ length: Math.min(jobs, items.length) }, async () => {
 			for (let item = queue.shift(); item; item = queue.shift()) {
 				const name = extractName(item.region);
-				active.add(name);
+				const size = sizes[items.indexOf(item)];
+				const entry = { got: 0, size };
+				active.set(name, entry);
+				queued--;
+				report();
 				const itemStarted = Date.now();
-				let got = 0;
 				try {
 					await download(item.region, item.md5, (n) => {
-						got += n;
+						entry.got += n;
 						done += n;
 						report();
 					});
 					await after?.(item);
 					progress.log(
-						`✓ ${name} · ${formatBytes(got)} · ${formatDuration(Date.now() - itemStarted)}`
+						`✓ ${name} · ${formatBytes(entry.got)} · ${formatDuration(Date.now() - itemStarted)}`
 					);
 				} catch (e) {
 					// Keep the total meaningful: count the failed download's missing part as done.
-					const size = sizes[items.indexOf(item)];
-					if (size !== undefined) done += Math.max(0, size - got);
+					if (size !== undefined) done += Math.max(0, size - entry.got);
 					errors.set(item.region, e);
 					progress.log(`${name}: download failed: ${describe(e)}`);
 				} finally {
 					active.delete(name);
-					remaining.splice(remaining.indexOf(name), 1);
 					report();
 				}
 			}

@@ -50,7 +50,7 @@ export async function runUpdate() {
 			'|---|---|---|---|',
 			...decisions.map(
 				(d) =>
-					`| ${d.country} | ${d.levels.map((l) => layerId(d.country, l)).join(', ')} | ${d.rebuild ? 'yes' : restoring(d).length ? `no; restore ${restoring(d).join(', ')} from the backup` : 'no'} | ${cell(d.reason)} |`
+					`| ${d.country} | ${d.levels.map((l) => layerId(d.country, l)).join(', ')} | ${d.rebuild ? ':white_check_mark:' : restoring(d).length ? `no; restore ${restoring(d).join(', ')} from the backup` : ':x:'} | ${cell(d.reason)} |`
 			)
 		];
 		await writeFile(output.replace(/(\.json)?$/, '.md'), table.join('\n') + '\n');
